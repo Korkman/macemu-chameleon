@@ -1,0 +1,135 @@
+// launcher_app.h - Unified Cross-Platform VM Launcher for Chameleon
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#ifndef LAUNCHER_APP_H
+#define LAUNCHER_APP_H
+
+#include "imgui_backend.h"
+#include "imgui_file_dialog.h"
+#include "imgui_prefs_ui.h"
+#include "launcher_disk_broker.h"
+#include "launcher_print_spool.h"
+#include "vm_bundle.h"
+#include "vm_process.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+struct VmEntry {
+	std::string bundle_path;
+	std::string display_name;
+	VmArch arch = VmArch::Unknown;
+	std::shared_ptr<PrefsDocument> prefs = std::make_shared<PrefsDocument>();
+	bool loaded = false;
+	bool missing = false;
+	std::string access_denied_msg;
+	VmProcess process;
+	std::string output_log;
+	bool last_exit_error = false;
+	bool stop_requested = false;
+	LauncherPrintSpool print_spool;
+	LauncherDiskBroker disk_broker;
+};
+
+class LauncherApp {
+public:
+	LauncherApp();
+	~LauncherApp();
+
+	int Run(int argc, char **argv);
+
+private:
+	void LoadConfig();
+	void SaveConfig() const;
+	std::string GetConfigPath() const;
+
+	void AddVmBundle(const std::string &path, bool select_after = true);
+	void ImportVmBundle(const std::string &path);
+	void SelectVm(int index);
+	void RefreshVmMetadata(VmEntry &vm);
+	bool SaveVmPrefs(VmEntry &vm);
+	void LaunchVm(VmEntry &vm);
+	void StopVm(VmEntry &vm);
+	void OpenInsertDiskDialogForVm(VmEntry &vm);
+	VmEntry *FindActiveBrokerVm(const std::string &bundle_path);
+	void SendDiskImageToVm(VmEntry &vm, const std::string &path, bool no_follow = false);
+	void PollVmDiskBroker(VmEntry &vm);
+	void HandleVmExited(VmEntry &vm, int exit_code, const std::string &final_out);
+	void PollRunningProcesses();
+	void RevealInFileManager(const std::string &path);
+
+	void DrawUi();
+	void DrawVmLibraryPane();
+	void DrawVmWorkspacePane();
+	void DrawNewVmModal();
+	void DrawRenameModal();
+	void DrawRemoveConfirmModal();
+	void DrawQuitConfirmModal();
+	void DrawLogModal();
+	void DrawDropConfirmModal();
+	void HandleDroppedPath(const std::string &path);
+	bool HasUnsavedChanges() const;
+
+	void SetStatus(const std::string &msg, bool is_error = false);
+
+	ImGuiBackend backend_;
+	NativeFileDialog dialogs_;
+	ImGuiPrefsPanel prefs_panel_;
+
+	std::vector<VmEntry> vms_;
+	int selected_idx_ = -1;
+
+	std::string self_exe_path_;
+	std::string search_filter_;
+
+	// Status toast
+	std::string status_msg_;
+	bool status_is_error_ = false;
+	double status_until_ = 0.0;
+
+	// New VM modal state
+	bool open_new_vm_modal_ = false;
+	std::string new_vm_name_ = "New Macintosh";
+	int new_vm_arch_idx_ = 1; // 0 = 68k (.b2vm), 1 = PPC (.sheepvm)
+	std::string new_vm_parent_dir_;
+	std::string new_vm_rom_path_;
+	bool new_vm_copy_rom_ = true;
+	bool new_vm_create_disk_ = true;
+	int new_vm_disk_mb_ = 512;
+	std::string new_vm_error_;
+
+	// Rename modal state
+	bool open_rename_modal_ = false;
+	int rename_vm_idx_ = -1;
+	std::string rename_input_;
+	std::string rename_error_;
+
+	// Remove confirmation modal state
+	bool open_remove_modal_ = false;
+	int remove_vm_idx_ = -1;
+
+	// Quit confirmation modal state
+	bool open_quit_modal_ = false;
+	bool quit_confirmed_ = false;
+
+	// VM output log modal state
+	bool open_log_modal_ = false;
+	int log_vm_idx_ = -1;
+
+	// Confirmation modal for disk images dropped onto a sandboxed VM window
+	bool open_drop_confirm_modal_ = false;
+	bool drop_confirm_modal_active_ = false;
+	std::string drop_confirm_vm_bundle_;
+	std::string drop_confirm_vm_name_;
+	std::string drop_confirm_path_;
+};
+
+// Returns a user-facing message if reading `path` (or its bundle `prefs`) fails
+// with a permission error (EACCES/EPERM), or an empty string otherwise.
+std::string GetBundleAccessDeniedMessage(const std::string &path);
+
+// Runs the unified VM launcher UI and returns the process exit code.
+int RunMacEmuLauncher(int argc, char **argv);
+
+#endif // LAUNCHER_APP_H

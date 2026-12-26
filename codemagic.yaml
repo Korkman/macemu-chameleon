@@ -1,0 +1,134 @@
+workflows:
+  macos-ci:
+    name: macOS (Universal arm64 + x86_64)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+        HOMEBREW_NO_INSTALL_CLEANUP: 1
+        CCACHE_DIR: /Users/builder/.ccache
+        CCACHE_MAXSIZE: 2G
+        CCACHE_SLOPPINESS: include_file_mtime,time_macros
+        UNIVERSAL_CONFIG_CACHE_DIR: /Users/builder/.config-cache
+    cache:
+      cache_paths:
+        - /Users/builder/.ccache
+        - /Users/builder/.config-cache
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: master
+          include: true
+          source: true
+      cancel_previous_builds: true
+    when:
+      changeset:
+        includes:
+          - 'Chameleon/'
+          - 'BasiliskII/'
+          - 'SheepShaver/'
+          - 'tests/'
+          - 'cxmon/'
+          - 'tools/build_universal_app.sh'
+          - 'codemagic.yaml'
+        excludes: &non_macos_excludes
+          - '**/*.md'
+          - '**/README*'
+          - '**/ChangeLog'
+          - '**/TODO'
+          - '**/COPYING'
+          - 'BasiliskII/src/Windows/'
+          - 'SheepShaver/src/Windows/'
+          - 'Chameleon/src/Windows/'
+          - 'BasiliskII/src/Unix/Linux/'
+          - 'SheepShaver/src/Unix/Linux/'
+          - 'SheepShaver/dist/freedesktop/'
+          - 'Chameleon/dist/freedesktop/'
+    scripts:
+      - name: Ensure Rosetta 2
+        script: |
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+      - name: Install build dependencies
+        when:
+          changeset:
+            includes:
+              - 'Chameleon/'
+              - 'BasiliskII/'
+              - 'SheepShaver/'
+              - 'tools/build_universal_app.sh'
+              - 'codemagic.yaml'
+            excludes: *non_macos_excludes
+        script: |
+          for pkg in autoconf automake ccache mpfr gmp; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          ccache -z
+          curl -fsSL -o SDL2.dmg https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-2.30.11.dmg
+          hdiutil attach -nobrowse -quiet SDL2.dmg
+          sudo cp -R /Volumes/SDL2/SDL2.framework /Library/Frameworks/
+          hdiutil detach -quiet /Volumes/SDL2
+          rm -f SDL2.dmg
+      - name: Build Chameleon (Universal)
+        when:
+          changeset:
+            includes:
+              - 'Chameleon/'
+              - 'BasiliskII/'
+              - 'SheepShaver/'
+              - 'tools/build_universal_app.sh'
+              - 'codemagic.yaml'
+            excludes: *non_macos_excludes
+        script: |
+          export PATH="$(brew --prefix)/opt/ccache/libexec:$PATH"
+          cd Chameleon/src/Unix
+          NO_CONFIGURE=1 ./autogen.sh
+          UNIVERSAL_CONFIGURE_FLAGS="--enable-sdl-framework=yes" \
+            ../../../tools/build_universal_app.sh Chameleon ../../../SheepShaver/src/MacOSX/SheepShaver.entitlements
+      - name: Build BasiliskII (Universal)
+        when:
+          changeset:
+            includes:
+              - 'BasiliskII/'
+              - 'tools/build_universal_app.sh'
+              - 'codemagic.yaml'
+            excludes: *non_macos_excludes
+        script: |
+          export PATH="$(brew --prefix)/opt/ccache/libexec:$PATH"
+          cd BasiliskII/src/Unix
+          NO_CONFIGURE=1 ./autogen.sh
+          UNIVERSAL_CONFIGURE_FLAGS="--enable-sdl-video --enable-sdl-audio --enable-sdl-framework=yes --enable-imgui" \
+            ../../../tools/build_universal_app.sh BasiliskII
+      - name: Build SheepShaver (Universal)
+        when:
+          changeset:
+            includes:
+              - 'SheepShaver/'
+              - 'BasiliskII/'
+              - 'tools/build_universal_app.sh'
+              - 'codemagic.yaml'
+            excludes: *non_macos_excludes
+        script: |
+          export PATH="$(brew --prefix)/opt/ccache/libexec:$PATH"
+          cd SheepShaver
+          make links
+          cd src/Unix
+          NO_CONFIGURE=1 ./autogen.sh
+          UNIVERSAL_CONFIGURE_FLAGS="--enable-sdl-video --enable-sdl-audio --enable-sdl-framework=yes --enable-imgui" \
+            ../../../tools/build_universal_app.sh SheepShaver ../MacOSX/SheepShaver.entitlements
+      - name: Run unit tests
+        when:
+          changeset:
+            includes:
+              - 'tests/'
+              - 'cxmon/'
+              - 'BasiliskII/'
+              - 'SheepShaver/'
+              - 'codemagic.yaml'
+            excludes: *non_macos_excludes
+        script: |
+          python3 -m unittest tests/test_codegen_x86.py tests/test_fatal_fault_handler.py tests/test_arm64_jit.py
+      - name: Show ccache stats
+        script: |
+          command -v ccache >/dev/null 2>&1 && ccache -s || true

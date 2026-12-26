@@ -1,0 +1,19 @@
+# Object files
+obj/*
+SheepShaver
+SheepShaver.app/
+
+# Autotools generated files
+Makefile
+aclocal.m4
+autom4te.cache/*
+config.h
+config.h.in
+config.cache
+config.*.cache
+config.log
+config.status
+configure
+
+# Generated files for CPU emulation
+ppc-execute-impl.cpp
