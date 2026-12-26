@@ -1,0 +1,186 @@
+# Unix makefile for SheepShaver
+
+## System specific configuration
+@SET_MAKE@
+SHELL = /bin/sh
+
+prefix = @prefix@
+exec_prefix = @exec_prefix@
+datarootdir = @datarootdir@
+bindir = @bindir@
+datadir = @datadir@
+mandir = @mandir@
+man1dir = $(mandir)/man1
+
+DESTDIR =
+
+CC = @CC@
+CXX = @CXX@
+CFLAGS = @CFLAGS@
+CXXFLAGS = @CXXFLAGS@
+CPPFLAGS = @CPPFLAGS@ -I../include -I. -I../CrossPlatform -I../slirp -I../SDL -I../third_party/imgui -I../third_party/imgui/backends -I../third_party/imgui/misc/cpp
+DEFS = @DEFS@ -D_REENTRANT -DDATADIR=\"$(datadir)/$(APP)\"
+LDFLAGS = @LDFLAGS@
+LIBS = @LIBS@
+SYSSRCS = @SYSSRCS@
+GFXACCEL_SRCS = @GFXACCEL_SRCS@
+CPUSRCS = @CPUSRCS@
+MONSRCS = @MONSRCS@
+PERL = @PERL@
+USE_DYNGEN = @USE_DYNGEN@
+ICNS_SUFFIX = @ICNS_SUFFIX@
+BLESS = @BLESS@
+EXEEXT = @EXEEXT@
+KEYCODES = @KEYCODES@
+INSTALL = @INSTALL@
+INSTALL_PROGRAM = @INSTALL_PROGRAM@
+INSTALL_DATA = @INSTALL_DATA@
+
+SLIRP_CFLAGS = @SLIRP_CFLAGS@
+SLIRP_SRCS = @SLIRP_SRCS@
+
+XPLAT_SRCS = ../CrossPlatform/vm_alloc.cpp ../CrossPlatform/sigsegv.cpp ../CrossPlatform/video_blit.cpp
+
+## Files
+SRCS = ../main.cpp main_unix.cpp ../prefs.cpp ../prefs_items.cpp ../vm_bundle.cpp prefs_unix.cpp sys_unix.cpp \
+    ../rom_patches.cpp ../rsrc_patches.cpp ../emul_op.cpp ../name_registry.cpp \
+    ../macos_util.cpp ../timer.cpp timer_unix.cpp ../xpram.cpp xpram_unix.cpp \
+    ../adb.cpp ../sony.cpp ../disk.cpp ../cdrom.cpp ../scsi.cpp \
+    ../gfxaccel.cpp ../video.cpp ../audio.cpp ../ether.cpp ../thunks.cpp \
+    ../serial.cpp ../extfs.cpp disk_sparsebundle.cpp tinyxml2.cpp \
+    ../user_strings.cpp user_strings_unix.cpp \
+    sshpty.c strlcpy.c $(XPLAT_SRCS) $(SYSSRCS) $(GFXACCEL_SRCS) $(CPUSRCS) $(MONSRCS) $(SLIRP_SRCS)
+APP = SheepShaver
+APP_EXE = $(APP)$(EXEEXT)
+APP_APP = $(APP).app
+
+PROGS = $(APP_EXE)
+
+## Rules
+.PHONY: modules install uninstall clean distclean depend dep universal_app
+.SUFFIXES:
+.SUFFIXES: .c .cpp .S .o .h
+
+all: $(PROGS)
+
+OBJ_DIR = obj
+$(OBJ_DIR):
+	mkdir -p $(OBJ_DIR)
+
+define SRCS_LIST_TO_OBJS
+	$(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(foreach file, $(SRCS), \
+	$(basename $(notdir $(file))))))
+endef
+OBJS = $(SRCS_LIST_TO_OBJS)
+$(OBJS): | $(OBJ_DIR)
+
+SRC_PATHS += $(sort $(foreach file, $(SRCS), $(dir $(file))))
+VPATH :=
+VPATH += $(addprefix :, $(subst  ,:, $(filter-out $($(subst, :, ,$(VPATH))), $(SRC_PATHS))))
+
+$(APP_EXE): $(OBJ_DIR) $(OBJS) $(BLESS)
+	$(CXX) -o $@ $(LDFLAGS) $(OBJS) $(LIBS)
+	$(BLESS) $(APP_EXE)
+
+$(APP)_app: $(APP) ../MacOSX/Info.plist ../MacOSX/$(APP)$(ICNS_SUFFIX).icns ../MacOSX/SheepShaver.entitlements
+	rm -rf $(APP_APP)/Contents
+	mkdir -p $(APP_APP)/Contents
+	./cpr.sh ../MacOSX/Info.plist $(APP_APP)/Contents/
+	echo -n 'APPL????' > $(APP_APP)/Contents/PkgInfo
+	mkdir -p $(APP_APP)/Contents/MacOS
+	./cpr.sh $(APP) $(APP_APP)/Contents/MacOS/
+	strip -x $(APP_APP)/Contents/MacOS/$(APP)
+	mkdir -p $(APP_APP)/Contents/Resources
+	cp -f ../MacOSX/SheepShaver$(ICNS_SUFFIX).icns $(APP_APP)/Contents/Resources/SheepShaver.icns
+	codesign --force --sign - --entitlements ../MacOSX/SheepShaver.entitlements $(APP_APP)
+
+universal_app:
+	../../../tools/build_universal_app.sh $(APP) ../MacOSX/SheepShaver.entitlements
+
+modules:
+	cd Linux/NetDriver; make
+
+install: $(PROGS) installdirs
+	$(INSTALL_PROGRAM) $(APP_EXE) $(DESTDIR)$(bindir)/$(APP_EXE)
+	-$(INSTALL_DATA) $(APP).1 $(DESTDIR)$(man1dir)/$(APP).1
+	$(INSTALL_DATA) $(KEYCODES) $(DESTDIR)$(datadir)/$(APP)/keycodes
+	$(INSTALL_DATA) tunconfig $(DESTDIR)$(datadir)/$(APP)/tunconfig
+	chmod 755 $(DESTDIR)$(datadir)/$(APP)/tunconfig
+	mkdir -p $(DESTDIR)$(datadir)/applications \
+		$(DESTDIR)$(datadir)/icons/hicolor/scalable/apps \
+		$(DESTDIR)$(datadir)/icons/hicolor/256x256/apps
+	$(INSTALL_DATA) ../../dist/freedesktop/org.macemu.SheepShaver.desktop $(DESTDIR)$(datadir)/applications/org.macemu.SheepShaver.desktop
+	$(INSTALL_DATA) ../../dist/freedesktop/org.macemu.SheepShaver.svg $(DESTDIR)$(datadir)/icons/hicolor/scalable/apps/org.macemu.SheepShaver.svg
+	$(INSTALL_DATA) ../../dist/freedesktop/org.macemu.SheepShaver.png $(DESTDIR)$(datadir)/icons/hicolor/256x256/apps/org.macemu.SheepShaver.png
+
+installdirs:
+	$(SHELL) mkinstalldirs $(DESTDIR)$(bindir) $(DESTDIR)$(man1dir) $(DESTDIR)$(datadir)/$(APP)
+
+uninstall:
+	rm -f $(DESTDIR)$(bindir)/$(APP_EXE)
+	rm -f $(DESTDIR)$(man1dir)/$(APP).1
+	rm -f $(DESTDIR)$(datadir)/$(APP)/keycodes
+	rm -f $(DESTDIR)$(datadir)/$(APP)/tunconfig
+	rm -f $(DESTDIR)$(datadir)/applications/org.macemu.SheepShaver.desktop
+	rm -f $(DESTDIR)$(datadir)/icons/hicolor/scalable/apps/org.macemu.SheepShaver.svg
+	rm -f $(DESTDIR)$(datadir)/icons/hicolor/256x256/apps/org.macemu.SheepShaver.png
+	-rmdir $(DESTDIR)$(datadir)/$(APP) 2>/dev/null || true
+
+clean:
+	rm -f $(PROGS) $(OBJ_DIR)/* core* *.core *~ *.bak ppc-execute-impl.cpp
+	rm -f dyngen {basic,ppc}-dyngen-ops*.hpp ppc_asm.out.s
+	rm -rf $(APP_APP)
+
+distclean: clean
+	rm -rf $(OBJ_DIR)
+	rm -f Makefile
+	rm -f config.cache config.*.cache config.log config.status config.h
+	rm -f ../MacOSX/Info.plist
+
+depend dep:
+	makedepend $(CPPFLAGS)  # Truncate out previous rules
+	# Manually process emitted obj targets to take out extra directory layers
+	makedepend $(CPPFLAGS) -pobj/ -Y. $(SRCS) -f- 2>/dev/null | sed 's#^obj/.*/\(.*\.o\):#obj/\1:#' >> Makefile
+
+$(OBJ_DIR)/%.o : ../slirp/%.c | $(OBJ_DIR)
+	$(CC) $(CPPFLAGS) $(DEFS) $(CFLAGS) $(SLIRP_CFLAGS) -c $< -o $@
+$(OBJ_DIR)/%.o : %.c | $(OBJ_DIR)
+	$(CC) $(CPPFLAGS) $(DEFS) $(CFLAGS) -c $< -o $@
+$(OBJ_DIR)/%.o : %.cpp | $(OBJ_DIR)
+	$(CXX) $(CPPFLAGS) $(DEFS) $(CXXFLAGS) -c $< -o $@
+$(OBJ_DIR)/%.o : %.mm | $(OBJ_DIR)
+	$(CXX) $(CPPFLAGS) $(DEFS) $(CXXFLAGS) -c $< -o $@
+$(OBJ_DIR)/%.o : %.S | $(OBJ_DIR)
+	$(CPP) $(CPPFLAGS) -D__ASSEMBLY__ $< -o $*.out.s
+	$(AS) $(ASFLAGS) -o $@ $*.out.s
+	rm $*.out.s
+
+# Kheperix CPU emulator
+kpxsrcdir = ../kpx_cpu/src
+GENEXECPL = $(kpxsrcdir)/cpu/ppc/genexec.pl
+
+$(OBJ_DIR)/ppc-execute.o: ppc-execute-impl.cpp
+ppc-execute-impl.cpp: $(kpxsrcdir)/cpu/ppc/ppc-decode.cpp $(GENEXECPL)
+	$(CXX) -E $(CPPFLAGS) -DGENEXEC $< | $(PERL) $(GENEXECPL) > $@
+
+# PowerPC CPU tester
+TESTSRCS_ = mathlib/ieeefp.cpp mathlib/mathlib.cpp cpu/ppc/ppc-cpu.cpp cpu/ppc/ppc-decode.cpp cpu/ppc/ppc-execute.cpp cpu/ppc/ppc-translate.cpp test/test-powerpc.cpp $(MONSRCS) vm_alloc.cpp utils/utils-cpuinfo.cpp
+ifeq ($(USE_DYNGEN),yes)
+TESTSRCS_ += cpu/jit/jit-cache.cpp cpu/jit/basic-dyngen.cpp cpu/jit/jit-helpers.cpp cpu/ppc/ppc-dyngen.cpp cpu/ppc/ppc-jit.cpp
+endif
+TESTSRCS  = $(TESTSRCS_:%.cpp=$(kpxsrcdir)/%.cpp)
+
+define TESTSRCS_LIST_TO_OBJS
+	$(addprefix $(OBJ_DIR)/, $(addsuffix .o, $(foreach file, $(TESTSRCS), \
+	$(basename $(notdir $(file))))))
+endef
+TESTOBJS  = $(TESTSRCS_LIST_TO_OBJS)
+
+$(OBJ_DIR)/test-powerpc.o: $(kpxsrcdir)/test/test-powerpc.cpp
+	$(CXX) $(CPPFLAGS) $(DEFS) $(CXXFLAGS) -DEMU_KHEPERIX -c $< -o $@
+
+test-powerpc$(EXEEXT): $(TESTOBJS)
+	$(CXX) -o $@ $(LDFLAGS) $(TESTOBJS) $(LIBS)
+
+#-------------------------------------------------------------------------
+# DO NOT DELETE THIS LINE -- make depend depends on it.

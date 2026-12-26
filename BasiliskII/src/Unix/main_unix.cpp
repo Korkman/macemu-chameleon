@@ -1,0 +1,1362 @@
+/*
+ *  main_unix.cpp - Startup code for Unix
+ *
+ *  Basilisk II (C) Christian Bauer
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program; if not, write to the Free Software
+ *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ */
+
+#include "sysdeps.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <errno.h>
+#include <sstream>
+
+#ifdef USE_SDL
+# include "my_sdl.h"
+#if !SDL_VERSION_ATLEAST(3, 0, 0)
+#define SDL_PLATFORM_MACOS	__MACOSX__
+#endif
+#endif
+
+#ifndef USE_SDL_VIDEO
+# include <X11/Xlib.h>
+#endif
+
+#include <pthread.h>
+
+#include <sys/mman.h>
+
+#if SDL_PLATFORM_MACOS
+# include "utils_macosx.h"
+#endif
+
+#if !EMULATED_68K && defined(__NetBSD__)
+# include <m68k/sync_icache.h> 
+# include <m68k/frame.h>
+# include <sys/param.h>
+# include <sys/sysctl.h>
+struct sigstate {
+	int ss_flags;
+	struct frame ss_frame;
+	struct fpframe ss_fpstate;
+};
+# define SS_FPSTATE  0x02
+# define SS_USERREGS 0x04
+#endif
+
+#ifdef ENABLE_XF86_DGA
+# include <X11/Xutil.h>
+# include <X11/extensions/Xxf86dga.h>
+#endif
+
+#include <string>
+using std::string;
+
+#include "cpu_emulation.h"
+#include "sys.h"
+#include "rom_patches.h"
+#include "xpram.h"
+#include "timer.h"
+#include "video.h"
+#include "emul_op.h"
+#include "prefs.h"
+#include "prefs_editor.h"
+#include "vm_bundle.h"
+#include "vm_sandbox.h"
+#include "macos_util.h"
+#include "user_strings.h"
+#include "version.h"
+#include "main.h"
+#include "vm_alloc.h"
+#include "sigsegv.h"
+#include "emu_mode.h"
+
+#if USE_JIT
+extern void flush_icache_range(uint8 *start, uint32 size); // from compemu_support.cpp
+#endif
+
+#ifdef ENABLE_MON
+# include "mon.h"
+#endif
+
+#define DEBUG 0
+#include "debug.h"
+
+
+// Constants
+#if !EMULATED_68K
+const int SIG_STACK_SIZE = SIGSTKSZ;	// Size of signal stack
+#endif
+const int SCRATCH_MEM_SIZE = 0x10000;	// Size of scratch memory area
+
+
+#if !EMULATED_68K
+// RAM and ROM pointers
+uint32 RAMBaseMac;		// RAM base (Mac address space)
+uint8 *RAMBaseHost;		// RAM base (host address space)
+uint32 RAMSize;			// Size of RAM
+uint32 RAMRomAreaSize = 0;	// Allocated host area size at RAMBaseHost
+uint32 ROMBaseMac;		// ROM base (Mac address space)
+uint8 *ROMBaseHost;		// ROM base (host address space)
+uint32 ROMSize;			// Size of ROM
+#endif
+
+
+// CPU and FPU type, addressing mode
+int CPUType;
+bool CPUIs68060;
+int FPUType;
+bool TwentyFourBitAddressing;
+
+
+// Global variables
+#ifndef USE_SDL_VIDEO
+extern char *x_display_name;						// X11 display name
+extern Display *x_display;							// X11 display handle
+#ifdef X11_LOCK_TYPE
+X11_LOCK_TYPE x_display_lock = X11_LOCK_INIT;		// X11 display lock
+#endif
+#endif
+
+static uint8 last_xpram[XPRAM_SIZE];				// Buffer for monitoring XPRAM changes
+
+#if !EMULATED_68K
+static pthread_t emul_thread;						// Handle of MacOS emulation thread (main thread)
+#endif
+static int use_gui = -1;   							// Override prefs and show gui
+
+static bool xpram_thread_active = false;			// Flag: XPRAM watchdog installed
+static volatile bool xpram_thread_cancel = false;	// Flag: Cancel XPRAM thread
+static pthread_t xpram_thread;						// XPRAM watchdog
+
+static bool tick_thread_active = false;				// Flag: 60Hz thread installed
+static volatile bool tick_thread_cancel = false;	// Flag: Cancel 60Hz thread
+static pthread_t tick_thread;						// 60Hz thread
+static pthread_attr_t tick_thread_attr;				// 60Hz thread attributes
+
+static pthread_mutex_t intflag_lock = PTHREAD_MUTEX_INITIALIZER;	// Mutex to protect InterruptFlags
+#define LOCK_INTFLAGS pthread_mutex_lock(&intflag_lock)
+#define UNLOCK_INTFLAGS pthread_mutex_unlock(&intflag_lock)
+
+#if !EMULATED_68K
+#define SIG_IRQ SIGUSR1
+static struct sigaction sigirq_sa;	// Virtual 68k interrupt signal
+static struct sigaction sigill_sa;	// Illegal instruction
+static void *sig_stack = NULL;		// Stack for signal handlers
+uint16 EmulatedSR;					// Emulated bits of SR (supervisor bit and interrupt mask)
+#endif
+
+uint8 *ScratchMem = NULL;			// Scratch memory for Mac ROM writes
+
+#ifdef ENABLE_MON
+static struct sigaction sigint_sa;	// sigaction for SIGINT handler
+static void sigint_handler(...);
+static struct sigaction sigstpsa;	// sigaction for SIGTSTP (Ctrl+Z) handler
+static void sigstp_handler(int sig);
+#endif
+
+#if REAL_ADDRESSING
+static bool lm_area_mapped = false;	// Flag: Low Memory area mmap()ped
+#endif
+
+
+// Prototypes
+static void *xpram_func(void *arg);
+static void *tick_func(void *arg);
+#if !EMULATED_68K
+static void sigirq_handler(int sig, int code, struct sigcontext *scp);
+static void sigill_handler(int sig, int code, struct sigcontext *scp);
+extern "C" void EmulOpTrampoline(void);
+#endif
+
+/*
+ *  Ersatz functions
+ */
+
+extern "C" {
+
+#ifndef HAVE_STRDUP
+char *strdup(const char *s)
+{
+	char *n = (char *)malloc(strlen(s) + 1);
+	strcpy(n, s);
+	return n;
+}
+#endif
+
+}
+
+
+/*
+ *  Helpers to map memory that can be accessed from the Mac side
+ */
+
+// NOTE: VM_MAP_32BIT is only used when compiling a 64-bit JIT on specific platforms
+void *vm_acquire_mac(size_t size)
+{
+	return vm_acquire(size, VM_MAP_DEFAULT | VM_MAP_32BIT);
+}
+
+#if REAL_ADDRESSING
+static int vm_acquire_mac_fixed(void *addr, size_t size)
+{
+	return vm_acquire_fixed(addr, size, VM_MAP_DEFAULT | VM_MAP_32BIT);
+}
+#endif
+
+/*
+ *  SIGSEGV handler
+ */
+
+static sigsegv_return_t sigsegv_handler(sigsegv_info_t *sip)
+{
+	const uintptr fault_address = (uintptr)sigsegv_get_fault_address(sip);
+#if ENABLE_VOSF
+	// Handle screen fault
+	extern bool Screen_fault_handler(sigsegv_info_t *sip);
+	if (Screen_fault_handler(sip))
+		return SIGSEGV_RETURN_SUCCESS;
+#endif
+
+#ifdef HAVE_SIGSEGV_SKIP_INSTRUCTION
+	// Ignore writes to ROM
+	if (((uintptr)fault_address - (uintptr)ROMBaseHost) < ROMSize)
+		return SIGSEGV_RETURN_SKIP_INSTRUCTION;
+
+	// Ignore all other faults, if requested
+	if (PrefsFindBool("ignoresegv"))
+		return SIGSEGV_RETURN_SKIP_INSTRUCTION;
+#endif
+
+	return SIGSEGV_RETURN_FAILURE;
+}
+
+/*
+ *  Dump state when everything went wrong after a SEGV
+ */
+
+static void sigsegv_dump_state(sigsegv_info_t *sip)
+{
+	const sigsegv_address_t fault_address = sigsegv_get_fault_address(sip);
+	const sigsegv_address_t fault_instruction = sigsegv_get_fault_instruction_address(sip);
+	fprintf(stderr, "Caught SIGSEGV at address %p", fault_address);
+	if (fault_instruction != SIGSEGV_INVALID_ADDRESS)
+		fprintf(stderr, " [IP=%p]", fault_instruction);
+	fprintf(stderr, "\n");
+#if EMULATED_68K
+	uaecptr nextpc;
+	extern void m68k_dumpstate(uaecptr *nextpc);
+	m68k_dumpstate(&nextpc);
+#endif
+#if USE_JIT && JIT_DEBUG
+	extern void compiler_dumpstate(void);
+	compiler_dumpstate();
+#endif
+	VideoQuitFullScreen();
+#ifdef ENABLE_MON
+	const char *arg[4] = {"mon", "-m", "-r", NULL};
+	mon(3, arg);
+#endif
+	QuitEmulator();
+}
+
+
+/*
+ *  Update virtual clock and trigger interrupts if necessary
+ */
+
+uint16 emulated_ticks;
+void cpu_do_check_ticks(void)
+{
+	static int delay = -1;
+	if (delay < 0)
+		delay = PrefsFindInt32("delay");
+	if (delay)
+		usleep(delay);
+}
+
+
+/*
+ *  Main program
+ */
+
+static void usage(const char *prg_name)
+{
+	printf(
+		"Usage: %s [OPTION...]\n"
+		"\nUnix options:\n"
+		"  --config FILE\n    read/write configuration from/to FILE\n"
+		"  --display STRING\n    X display to use\n"
+		"  --break ADDRESS\n    set ROM breakpoint in hexadecimal\n"
+		"  --loadbreak FILE\n    load breakpoint from FILE\n"
+		"  --rominfo\n    dump ROM information\n"
+		"  --switch SWITCH_PATH\n    vde_switch address\n"
+		, prg_name
+	);
+	LoadPrefs(NULL); // read the prefs file so PrefsPrintUsage() will print the correct default values
+	PrefsPrintUsage();
+	printf("\nBuild Date: %s\n", __DATE__);
+	exit(0);
+}
+
+extern string UserPrefsPath; // from prefs_unix.cpp
+#if SDL_PLATFORM_MACOS
+extern void set_current_directory();
+#endif
+
+B2_NS_BEGIN
+int RunEmulator(int argc, char **argv)
+{
+	PlatformLaunchContext launch_ctx = PlatformCaptureLaunchContext(argc, argv);
+	bool prefs_editor_ran = false;
+	const char *vmdir = NULL;
+	char str[256];
+
+	// Initialize variables
+	RAMBaseHost = NULL;
+	ROMBaseHost = NULL;
+	srand(time(NULL));
+	tzset();
+
+	// Print some info
+	printf(GetString(STR_ABOUT_TEXT1), VERSION_MAJOR, VERSION_MINOR);
+	printf(" %s\n", GetString(STR_ABOUT_TEXT2));
+
+	// Parse command line arguments
+	for (int i=1; i<argc; i++) {
+		if (strcmp(argv[i], "--help") == 0) {
+			usage(argv[0]);
+#ifndef USE_SDL_VIDEO
+		} else if (strcmp(argv[i], "--display") == 0) {
+			argv[i++] = NULL;
+			if (i < argc) {
+				x_display_name = strdup(argv[i]);
+				argv[i] = NULL;
+			}
+#endif
+		} else if (strcmp(argv[i], "--break") == 0) {
+			argv[i++] = NULL;
+			if (i < argc) {
+				std::stringstream ss;
+				ss << std::hex << argv[i];
+				ss >> ROMBreakpoint;
+				argv[i] = NULL;
+			}
+#ifdef ENABLE_MON
+		} else if (strcmp(argv[i], "--loadbreak") == 0) {
+			argv[i++] = NULL;
+			if (i < argc)
+				mon_load_break_point(argv[i]);
+#endif
+		} else if (strcmp(argv[i], "--config") == 0) {
+			argv[i++] = NULL;
+			if (i < argc) {
+				UserPrefsPath = argv[i];
+				argv[i] = NULL;
+			}
+		} else if (strcmp(argv[i], "--rominfo") == 0) {
+			argv[i] = NULL;
+			PrintROMInfo = true;
+		} else if (strcmp(argv[i], "--switch") == 0) {
+			argv[i] = NULL;
+			if (argv[++i] == NULL) {
+				printf("switch address not defined\n");
+				usage(argv[0]);
+			}
+			vde_sock = argv[i];
+			argv[i] = NULL;
+		} else if (strcmp(argv[i], "--nogui") == 0) {
+			// We intercept the --nogui commandline so that the settings
+			// window can change the setting from the prefs file
+			argv[i++] = NULL;
+			if (i < argc) {
+				if (strcmp(argv[i], "true") == 0) {
+					use_gui = false;
+					argv[i] = NULL;
+				}
+				else if (strcmp(argv[i], "false") == 0) {
+					use_gui = true;
+					argv[i] = NULL;
+				}
+			} else {
+				use_gui = false;
+			}
+		} else if (strcmp(argv[i], "--gui") == 0 || strcmp(argv[i], "--settings") == 0) {
+			// Alternative commands to enter the GUI
+			use_gui = true;
+			argv[i] = NULL;
+		} else if (TryConsumeVmDirArg(argc, argv, i, &vmdir)) {
+			// handled
+		}
+		
+#if defined(__APPLE__) && defined(__MACH__)
+		// Mac OS X likes to pass in various options of its own, when launching an app.
+		// Attempt to ignore these.
+		if (argv[i]) {
+			const char * mac_psn_prefix = "-psn_";
+			if (strcmp(argv[i], "-NSDocumentRevisionsDebugMode") == 0) {
+				argv[i] = NULL;
+			} else if (strncmp(mac_psn_prefix, argv[i], strlen(mac_psn_prefix)) == 0) {
+				argv[i] = NULL;
+			}
+		}
+#endif
+	}
+
+	// Remove processed arguments
+	for (int i=1; i<argc; i++) {
+		int k;
+		for (k=i; k<argc; k++)
+			if (argv[k] != NULL)
+				break;
+		if (k > i) {
+			k -= i;
+			for (int j=i+k; j<argc; j++)
+				argv[j-k] = argv[j];
+			argc -= k;
+		}
+	}
+
+	// Enter VM bundle directory (after CLI parsing so other relative paths resolve against original CWD)
+	if (vmdir) {
+		vmdir = EnterVmBundleDir(vmdir);
+	}
+
+	// Read preferences
+	SetXPRAMVmDir(vmdir);
+	PrefsInit(vmdir, argc, argv);
+	// Only use nogui preference if not passed as command line argument
+	if (use_gui == -1)
+		use_gui = !PrefsFindBool("nogui");
+
+	// Any command line arguments left?
+	for (int i=1; i<argc; i++) {
+		if (argv[i][0] == '-') {
+			fprintf(stderr, "Unrecognized option '%s'\n", argv[i]);
+			usage(argv[0]);
+		}
+	}
+
+#ifndef USE_SDL_VIDEO
+	// Open display
+	x_display = XOpenDisplay(x_display_name);
+	if (x_display == NULL) {
+		char str[256];
+		snprintf(str, sizeof(str), GetString(STR_NO_XSERVER_ERR), XDisplayName(x_display_name));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+
+#if defined(ENABLE_XF86_DGA) && !defined(ENABLE_MON)
+	// Fork out, so we can return from fullscreen mode when things get ugly
+	XF86DGAForkApp(DefaultScreen(x_display));
+#endif
+#endif
+
+#ifdef USE_SDL
+	// Initialize SDL system
+	int sdl_flags = 0;
+#ifdef USE_SDL_VIDEO
+	sdl_flags |= SDL_INIT_VIDEO;
+#endif
+#ifdef USE_SDL_AUDIO
+	sdl_flags |= SDL_INIT_AUDIO;
+#endif
+	assert(sdl_flags != 0);
+	if (!sdl_init_subsystems(sdl_flags)) {
+		char str[256];
+		snprintf(str, sizeof(str), "Could not initialize SDL: %s.\n", SDL_GetError());
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+	atexit(SDL_Quit);
+
+#if SDL_PLATFORM_MACOS && SDL_VERSION_ATLEAST(2,0,0)
+	// On Mac OS X hosts, SDL2 will create its own menu bar.  This is mostly OK,
+	// except that it will also install keyboard shortcuts, such as Command + Q,
+	// which can interfere with keyboard shortcuts in the guest OS.
+	//
+	// HACK: disable these shortcuts, while leaving all other pieces of SDL2's
+	// menu bar in-place.
+	disable_SDL2_macosx_menu_bar_keyboard_shortcuts();
+#endif
+	
+#endif
+
+	// Init system routines
+	SysInit();
+
+#if SDL_PLATFORM_MACOS
+	if (!vmdir) {
+		set_current_directory();
+	}
+#endif
+
+#ifdef ENABLE_IMGUI
+	if (use_gui) {
+		if (!PrefsEditor()) {
+			QuitEmulator();
+		}
+		prefs_editor_ran = true;
+	}
+#endif
+
+	PlatformApplySelfSandbox(launch_ctx, vmdir,
+	                         UserPrefsPath.empty() ? NULL : UserPrefsPath.c_str(),
+	                         false, prefs_editor_ran);
+
+	// Install the handler for SIGSEGV
+	if (!sigsegv_install_handler(sigsegv_handler)) {
+		snprintf(str, sizeof(str), GetString(STR_SIG_INSTALL_ERR), "SIGSEGV", strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+	
+	// Register dump state function when we got mad after a segfault
+	sigsegv_set_dump_state(sigsegv_dump_state);
+
+	// Read RAM size
+	RAMSize = PrefsFindInt32("ramsize");
+	if (RAMSize <= 1000) {
+		RAMSize *= 1024 * 1024;
+	}
+	RAMSize &= 0xfff00000;	// Round down to 1MB boundary
+	if (RAMSize < 1024*1024) {
+		WarningAlert(GetString(STR_SMALL_RAM_WARN));
+		RAMSize = 1024*1024;
+	}
+	if (RAMSize > 1023*1024*1024)						// Cap to 1023MB (APD crashes at 1GB)
+		RAMSize = 1023*1024*1024;
+
+	RAMSize = RAMSize & -getpagesize();					// Round down to page boundary
+	
+	// Initialize VM system
+	vm_init();
+
+#if REAL_ADDRESSING
+	// Flag: RAM and ROM are contigously allocated from address 0
+	bool memory_mapped_from_zero = false;
+
+	// Make sure to map RAM & ROM at address 0 only on platforms that
+	// supports linker scripts to relocate the Basilisk II executable
+	// above 0x70000000
+#if HAVE_LINKER_SCRIPT
+	const bool can_map_all_memory = true;
+#else
+	const bool can_map_all_memory = false;
+#endif
+
+	// Try to allocate all memory from 0x0000, if it is not known to crash
+	if (can_map_all_memory && (vm_acquire_mac_fixed(0, RAMSize + ROM_MAX_SIZE) == 0)) {
+		D(bug("Could allocate RAM and ROM from 0x0000\n"));
+		memory_mapped_from_zero = true;
+	}
+	
+#ifndef PAGEZERO_HACK
+	// Otherwise, just create the Low Memory area (0x0000..0x2000)
+	else if (vm_acquire_mac_fixed(0, 0x2000) == 0) {
+		D(bug("Could allocate the Low Memory globals\n"));
+		lm_area_mapped = true;
+	}
+	
+	// Exit on failure
+	else {
+		snprintf(str, sizeof(str), GetString(STR_LOW_MEM_MMAP_ERR), strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+#endif
+#endif /* REAL_ADDRESSING */
+
+	// Open Mac ROM and peek version before allocating RAM/ROM
+	uint8 rom_hdr[ROM_HEADER_PEEK_SIZE] = {0};
+	FILE *rom_file = OpenROMFile(PrefsFindString("rom"), rom_hdr);
+	if (rom_file == NULL) {
+		QuitEmulator();
+	}
+	const uint32 area_size = PrepareRAMRomLayout(rom_hdr, RAMSize, ROM_MAX_SIZE + SCRATCH_MEM_SIZE);
+
+	// Create areas for Mac RAM and ROM
+#if REAL_ADDRESSING
+	if (memory_mapped_from_zero) {
+		RAMBaseHost = (uint8 *)0;
+		ROMBaseHost = RAMBaseHost + RAMSize;
+	}
+	else
+#endif
+	{
+		RAMRomAreaSize = area_size;
+		uint8 *ram_rom_area = (uint8 *)vm_acquire_mac(RAMRomAreaSize);
+		if (ram_rom_area == VM_MAP_FAILED) {
+			fclose(rom_file);
+			ErrorAlert(STR_NO_MEM_ERR);
+			QuitEmulator();
+		}
+		RAMBaseHost = ram_rom_area;
+		ROMBaseHost = RAMBaseHost + RAMSize;
+#if !REAL_ADDRESSING
+		ScratchMem = ROMBaseHost + ROM_MAX_SIZE + SCRATCH_MEM_SIZE / 2;
+#endif
+	}
+
+#if REAL_ADDRESSING
+	// Allocate scratch memory
+	ScratchMem = (uint8 *)vm_acquire_mac(SCRATCH_MEM_SIZE);
+	if (ScratchMem == VM_MAP_FAILED) {
+		fclose(rom_file);
+		ErrorAlert(STR_NO_MEM_ERR);
+		QuitEmulator();
+	}
+	ScratchMem += SCRATCH_MEM_SIZE/2;	// ScratchMem points to middle of block
+#endif
+
+#if DIRECT_ADDRESSING
+	// RAMBaseMac shall always be zero
+	MEMBaseDiff = (uintptr)RAMBaseHost;
+	RAMBaseMac = 0;
+	ROMBaseMac = Host2MacAddr(ROMBaseHost);
+#endif
+#if REAL_ADDRESSING
+	RAMBaseMac = Host2MacAddr(RAMBaseHost);
+	ROMBaseMac = Host2MacAddr(ROMBaseHost);
+#endif
+
+	// Load Mac ROM
+	if (!LoadROMFromFile(rom_file)) {
+		QuitEmulator();
+	}
+
+#if !EMULATED_68K
+	// Get CPU model
+	int mib[2] = {CTL_HW, HW_MODEL};
+	char *model;
+	size_t model_len;
+	sysctl(mib, 2, NULL, &model_len, NULL, 0);
+	model = (char *)malloc(model_len);
+	sysctl(mib, 2, model, &model_len, NULL, 0);
+	D(bug("Model: %s\n", model));
+
+	// Set CPU and FPU type
+	CPUIs68060 = false;
+	if (strstr(model, "020"))
+		CPUType = 2;
+	else if (strstr(model, "030"))
+		CPUType = 3;
+	else if (strstr(model, "040"))
+		CPUType = 4;
+	else if (strstr(model, "060")) {
+		CPUType = 4;
+		CPUIs68060 = true;
+	} else {
+		printf("WARNING: Cannot detect CPU type, assuming 68020\n");
+		CPUType = 2;
+	}
+	FPUType = 1;	// NetBSD has an FPU emulation, so the FPU ought to be available at all times
+	TwentyFourBitAddressing = false;
+#endif
+
+	// Initialize everything
+	if (!InitAll(vmdir))
+		QuitEmulator();
+	D(bug("Initialization complete\n"));
+
+	D(bug("Mac RAM starts at %p (%08x)\n", RAMBaseHost, RAMBaseMac));
+	D(bug("Mac ROM starts at %p (%08x)\n", ROMBaseHost, ROMBaseMac));
+
+#if !EMULATED_68K
+	// (Virtual) supervisor mode, disable interrupts
+	EmulatedSR = 0x2700;
+
+	// Get handle of main thread
+	emul_thread = pthread_self();
+
+	// Create and install stack for signal handlers
+	sig_stack = malloc(SIG_STACK_SIZE);
+	D(bug("Signal stack at %p\n", sig_stack));
+	if (sig_stack == NULL) {
+		ErrorAlert(STR_NOT_ENOUGH_MEMORY_ERR);
+		QuitEmulator();
+	}
+	stack_t new_stack;
+	new_stack.ss_sp = sig_stack;
+	new_stack.ss_flags = 0;
+	new_stack.ss_size = SIG_STACK_SIZE;
+	if (sigaltstack(&new_stack, NULL) < 0) {
+		snprintf(str, sizeof(str), GetString(STR_SIGALTSTACK_ERR), strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+
+	// Install SIGILL handler for emulating privileged instructions and
+	// executing A-Trap and EMUL_OP opcodes
+	sigemptyset(&sigill_sa.sa_mask);	// Block virtual 68k interrupts during SIGILL handling
+	sigaddset(&sigill_sa.sa_mask, SIG_IRQ);
+	sigaddset(&sigill_sa.sa_mask, SIGALRM);
+	sigill_sa.sa_handler = (void (*)(int))sigill_handler;
+	sigill_sa.sa_flags = SA_ONSTACK;
+	if (sigaction(SIGILL, &sigill_sa, NULL) < 0) {
+		snprintf(str, sizeof(str), GetString(STR_SIG_INSTALL_ERR), "SIGILL", strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+
+	// Install virtual 68k interrupt signal handler
+	sigemptyset(&sigirq_sa.sa_mask);
+	sigaddset(&sigirq_sa.sa_mask, SIGALRM);
+	sigirq_sa.sa_handler = (void (*)(int))sigirq_handler;
+	sigirq_sa.sa_flags = SA_ONSTACK | SA_RESTART;
+	if (sigaction(SIG_IRQ, &sigirq_sa, NULL) < 0) {
+		snprintf(str, sizeof(str), GetString(STR_SIG_INSTALL_ERR), "SIG_IRQ", strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+#endif
+
+#ifdef ENABLE_MON
+	// Setup SIGINT handler to enter mon
+	sigemptyset(&sigint_sa.sa_mask);
+	sigint_sa.sa_handler = (void (*)(int))sigint_handler;
+	sigint_sa.sa_flags = 0;
+	sigaction(SIGINT, &sigint_sa, NULL);
+
+	// Setup SIGTSTP handler (Ctrl+Z) to enter mon and resume afterwards
+	sigemptyset(&sigstpsa.sa_mask);
+	sigstpsa.sa_handler = (void (*)(int))sigstp_handler;
+	sigstpsa.sa_flags = 0;
+	sigaction(SIGTSTP, &sigstpsa, NULL);
+#endif
+
+	// Start 60Hz thread
+	Set_pthread_attr(&tick_thread_attr, 0);
+	tick_thread_active = (pthread_create(&tick_thread, &tick_thread_attr, tick_func, NULL) == 0);
+	if (!tick_thread_active) {
+		snprintf(str, sizeof(str), GetString(STR_TICK_THREAD_ERR), strerror(errno));
+		ErrorAlert(str);
+		QuitEmulator();
+	}
+	D(bug("60Hz thread started\n"));
+
+	// Start XPRAM watchdog thread
+	memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+	xpram_thread_active = (pthread_create(&xpram_thread, NULL, xpram_func, NULL) == 0);
+	D(bug("XPRAM thread started\n"));
+
+	// Start 68k and jump to ROM boot routine
+	D(bug("Starting emulation...\n"));
+	Start680x0();
+
+	QuitEmulator();
+	return 0;
+}
+B2_NS_END
+
+#ifndef CHAMELEON_UNIFIED
+int main(int argc, char **argv)
+{
+	return RunEmulator(argc, argv);
+}
+#endif
+
+
+/*
+ *  Quit emulator
+ */
+
+void QuitEmulator(void)
+{
+	D(bug("QuitEmulator\n"));
+
+#if EMULATED_68K
+	// Exit 680x0 emulation
+	Exit680x0();
+#endif
+
+	// Stop 60Hz thread
+	if (tick_thread_active) {
+		tick_thread_cancel = true;
+#ifdef HAVE_PTHREAD_CANCEL
+		pthread_cancel(tick_thread);
+#endif
+		pthread_join(tick_thread, NULL);
+	}
+
+	// Stop XPRAM watchdog thread
+	if (xpram_thread_active) {
+		xpram_thread_cancel = true;
+#ifdef HAVE_PTHREAD_CANCEL
+		pthread_cancel(xpram_thread);
+#endif
+		pthread_join(xpram_thread, NULL);
+	}
+
+	// Deinitialize everything
+	ExitAll();
+
+	// Free ROM/RAM areas
+	if (RAMBaseHost != NULL && RAMBaseHost != VM_MAP_FAILED && RAMRomAreaSize > 0) {
+		vm_release(RAMBaseHost, RAMRomAreaSize);
+		RAMBaseHost = NULL;
+		ROMBaseHost = NULL;
+		RAMRomAreaSize = 0;
+	}
+
+#if REAL_ADDRESSING
+	// Delete scratch memory area
+	if (ScratchMem != NULL && ScratchMem != (uint8 *)VM_MAP_FAILED) {
+		vm_release((void *)(ScratchMem - SCRATCH_MEM_SIZE/2), SCRATCH_MEM_SIZE);
+	}
+#endif
+	ScratchMem = NULL;
+
+#if REAL_ADDRESSING
+	// Delete Low Memory area
+	if (lm_area_mapped)
+		vm_release(0, 0x2000);
+#endif
+	
+	// Exit VM wrappers
+	vm_exit();
+
+	// Exit system routines
+	SysExit();
+
+	// Exit preferences
+	PrefsExit();
+
+	// Close X11 server connection
+#ifndef USE_SDL_VIDEO
+	if (x_display)
+		XCloseDisplay(x_display);
+#endif
+
+	exit(0);
+}
+
+
+/*
+ *  Code was patched, flush caches if necessary (i.e. when using a real 680x0
+ *  or a dynamically recompiling emulator)
+ */
+
+void FlushCodeCache(void *start, uint32 size)
+{
+#if USE_JIT
+    if (UseJIT)
+		flush_icache_range((uint8 *)start, size);
+#endif
+#if !EMULATED_68K && defined(__NetBSD__)
+	m68k_sync_icache(start, size);
+#endif
+}
+
+
+/*
+ *  SIGINT handler, enters mon
+ */
+
+#ifdef ENABLE_MON
+static void sigint_handler(...)
+{
+#if EMULATED_68K
+	uaecptr nextpc;
+	extern void m68k_dumpstate(uaecptr *nextpc);
+	m68k_dumpstate(&nextpc);
+#endif
+	VideoQuitFullScreen();
+	const char *arg[4] = {"mon", "-m", "-r", NULL};
+	mon(3, arg);
+	QuitEmulator();
+}
+
+
+/*
+ *  SIGTSTP handler (Ctrl+Z), enters mon and returns to emulation
+ */
+
+#ifdef ENABLE_MON
+static void sigstp_handler(int sig)
+{
+	// The emulated 68K is simply paused wherever it was. Enter cxmon in
+	// real-memory mode so memory/inspection commands see the actual emulated
+	// RAM. When the user types "x" to exit cxmon, control returns here and
+	// emulation continues from the exact point it was interrupted.
+	const char *arg[4] = {"mon", "-m", "-r", NULL};
+	mon(3, arg);
+}
+#endif
+#endif
+
+
+/*
+ *  Interrupt flags (must be handled atomically!)
+ */
+
+uint32 InterruptFlags = 0;
+
+#if EMULATED_68K
+void SetInterruptFlag(uint32 flag)
+{
+	LOCK_INTFLAGS;
+	InterruptFlags |= flag;
+	UNLOCK_INTFLAGS;
+}
+
+void ClearInterruptFlag(uint32 flag)
+{
+	LOCK_INTFLAGS;
+	InterruptFlags &= ~flag;
+	UNLOCK_INTFLAGS;
+}
+#endif
+
+#if !EMULATED_68K
+void TriggerInterrupt(void)
+{
+	pthread_kill(emul_thread, SIG_IRQ);
+}
+
+void TriggerNMI(void)
+{
+	// not yet supported
+}
+#endif
+
+
+/*
+ *  XPRAM watchdog thread (saves XPRAM every minute)
+ */
+
+static void xpram_watchdog(void)
+{
+	if (memcmp(last_xpram, XPRAM, XPRAM_SIZE)) {
+		memcpy(last_xpram, XPRAM, XPRAM_SIZE);
+		SaveXPRAM();
+	}
+}
+
+static void *xpram_func(void *arg)
+{
+	while (!xpram_thread_cancel) {
+		for (int i=0; i<60 && !xpram_thread_cancel; i++)
+			Delay_usec(999999);		// Only wait 1 second so we quit promptly when xpram_thread_cancel becomes true
+		xpram_watchdog();
+	}
+	return NULL;
+}
+
+
+/*
+ *  60Hz thread (really 60.15Hz)
+ */
+
+static void one_second(void)
+{
+	// Pseudo Mac 1Hz interrupt, update local time
+	WriteMacInt32(0x20c, TimerDateTime());
+
+	SetInterruptFlag(INTFLAG_1HZ);
+	TriggerInterrupt();
+}
+
+static void one_tick(void)
+{
+	static int tick_counter = 0;
+	if (++tick_counter > 60) {
+		tick_counter = 0;
+		one_second();
+	}
+
+	// Trigger 60Hz interrupt
+	if (ROMVersion != ROM_VERSION_CLASSIC || HasMacStarted()) {
+		SetInterruptFlag(INTFLAG_60HZ);
+		TriggerInterrupt();
+	}
+}
+
+bool tick_inhibit;
+static void *tick_func(void *arg)
+{
+	uint64 start = GetTicks_usec();
+	int64 ticks = 0;
+	uint64 next = start;
+	while (!tick_thread_cancel) {
+		if (!tick_inhibit)
+			one_tick();
+		next += 16625;
+		int64 delay = next - GetTicks_usec();
+		if (delay > 0)
+			Delay_usec(delay);
+		else if (delay < -16625)
+			next = GetTicks_usec();
+		ticks++;
+	}
+#if DEBUG
+	uint64 end = GetTicks_usec();
+	D(bug("%lld ticks in %lld usec = %f ticks/sec\n", ticks, end - start, ticks * 1000000.0 / (end - start)));
+#endif
+	return NULL;
+}
+
+
+#if !EMULATED_68K
+/*
+ *  Virtual 68k interrupt handler
+ */
+
+static void sigirq_handler(int sig, int code, struct sigcontext *scp)
+{
+	// Interrupts disabled? Then do nothing
+	if (EmulatedSR & 0x0700)
+		return;
+
+	struct sigstate *state = (struct sigstate *)scp->sc_ap;
+	M68kRegisters *regs = (M68kRegisters *)&state->ss_frame;
+
+	// Set up interrupt frame on stack
+	uint32 a7 = regs->a[7];
+	a7 -= 2;
+	WriteMacInt16(a7, 0x64);
+	a7 -= 4;
+	WriteMacInt32(a7, scp->sc_pc);
+	a7 -= 2;
+	WriteMacInt16(a7, scp->sc_ps | EmulatedSR);
+	scp->sc_sp = regs->a[7] = a7;
+
+	// Set interrupt level
+	EmulatedSR |= 0x2100;
+
+	// Jump to MacOS interrupt handler on return
+	scp->sc_pc = ReadMacInt32(0x64);
+}
+
+
+/*
+ *  SIGILL handler, for emulation of privileged instructions and executing
+ *  A-Trap and EMUL_OP opcodes
+ */
+
+static void sigill_handler(int sig, int code, struct sigcontext *scp)
+{
+	struct sigstate *state = (struct sigstate *)scp->sc_ap;
+	uint16 *pc = (uint16 *)scp->sc_pc;
+	uint16 opcode = *pc;
+	M68kRegisters *regs = (M68kRegisters *)&state->ss_frame;
+
+#define INC_PC(n) scp->sc_pc += (n)
+
+#define GET_SR (scp->sc_ps | EmulatedSR)
+
+#define STORE_SR(v) \
+	scp->sc_ps = (v) & 0xff; \
+	EmulatedSR = (v) & 0xe700; \
+	if (((v) & 0x0700) == 0 && InterruptFlags) \
+		TriggerInterrupt();
+
+//printf("opcode %04x at %p, sr %04x, emul_sr %04x\n", opcode, pc, scp->sc_ps, EmulatedSR);
+
+	if ((opcode & 0xf000) == 0xa000) {
+
+		// A-Line instruction, set up A-Line trap frame on stack
+		uint32 a7 = regs->a[7];
+		a7 -= 2;
+		WriteMacInt16(a7, 0x28);
+		a7 -= 4;
+		WriteMacInt32(a7, (uint32)pc);
+		a7 -= 2;
+		WriteMacInt16(a7, GET_SR);
+		scp->sc_sp = regs->a[7] = a7;
+
+		// Jump to MacOS A-Line handler on return
+		scp->sc_pc = ReadMacInt32(0x28);
+
+	} else if ((opcode & 0xff00) == 0x7100) {
+
+		// Extended opcode, push registers on user stack
+		uint32 a7 = regs->a[7];
+		a7 -= 4;
+		WriteMacInt32(a7, (uint32)pc);
+		a7 -= 2;
+		WriteMacInt16(a7, scp->sc_ps);
+		for (int i=7; i>=0; i--) {
+			a7 -= 4;
+			WriteMacInt32(a7, regs->a[i]);
+		}
+		for (int i=7; i>=0; i--) {
+			a7 -= 4;
+			WriteMacInt32(a7, regs->d[i]);
+		}
+		scp->sc_sp = regs->a[7] = a7;
+
+		// Jump to EmulOp trampoline code on return
+		scp->sc_pc = (uint32)EmulOpTrampoline;
+		
+	} else switch (opcode) {	// Emulate privileged instructions
+
+		case 0x40e7:	// move sr,-(sp)
+			regs->a[7] -= 2;
+			WriteMacInt16(regs->a[7], GET_SR);
+			scp->sc_sp = regs->a[7];
+			INC_PC(2);
+			break;
+
+		case 0x46df: {	// move (sp)+,sr
+			uint16 sr = ReadMacInt16(regs->a[7]);
+			STORE_SR(sr);
+			regs->a[7] += 2;
+			scp->sc_sp = regs->a[7];
+			INC_PC(2);
+			break;
+		}
+
+		case 0x007c: {	// ori #xxxx,sr
+			uint16 sr = GET_SR | pc[1];
+			scp->sc_ps = sr & 0xff;		// oring bits into the sr can't enable interrupts, so we don't need to call STORE_SR
+			EmulatedSR = sr & 0xe700;
+			INC_PC(4);
+			break;
+		}
+
+		case 0x027c: {	// andi #xxxx,sr
+			uint16 sr = GET_SR & pc[1];
+			STORE_SR(sr);
+			INC_PC(4);
+			break;
+		}
+
+		case 0x46fc:	// move #xxxx,sr
+			STORE_SR(pc[1]);
+			INC_PC(4);
+			break;
+
+		case 0x46ef: {	// move (xxxx,sp),sr
+			uint16 sr = ReadMacInt16(regs->a[7] + (int32)(int16)pc[1]);
+			STORE_SR(sr);
+			INC_PC(4);
+			break;
+		}
+
+		case 0x46d8:	// move (a0)+,sr
+		case 0x46d9: {	// move (a1)+,sr
+			uint16 sr = ReadMacInt16(regs->a[opcode & 7]);
+			STORE_SR(sr);
+			regs->a[opcode & 7] += 2;
+			INC_PC(2);
+			break;
+		}
+
+		case 0x40f8:	// move sr,xxxx.w
+			WriteMacInt16(pc[1], GET_SR);
+			INC_PC(4);
+			break;
+
+		case 0x40d0:	// move sr,(a0)
+		case 0x40d1:	// move sr,(a1)
+		case 0x40d2:	// move sr,(a2)
+		case 0x40d3:	// move sr,(a3)
+		case 0x40d4:	// move sr,(a4)
+		case 0x40d5:	// move sr,(a5)
+		case 0x40d6:	// move sr,(a6)
+		case 0x40d7:	// move sr,(sp)
+			WriteMacInt16(regs->a[opcode & 7], GET_SR);
+			INC_PC(2);
+			break;
+
+		case 0x40c0:	// move sr,d0
+		case 0x40c1:	// move sr,d1
+		case 0x40c2:	// move sr,d2
+		case 0x40c3:	// move sr,d3
+		case 0x40c4:	// move sr,d4
+		case 0x40c5:	// move sr,d5
+		case 0x40c6:	// move sr,d6
+		case 0x40c7:	// move sr,d7
+			regs->d[opcode & 7] = GET_SR;
+			INC_PC(2);
+			break;
+
+		case 0x46c0:	// move d0,sr
+		case 0x46c1:	// move d1,sr
+		case 0x46c2:	// move d2,sr
+		case 0x46c3:	// move d3,sr
+		case 0x46c4:	// move d4,sr
+		case 0x46c5:	// move d5,sr
+		case 0x46c6:	// move d6,sr
+		case 0x46c7: {	// move d7,sr
+			uint16 sr = regs->d[opcode & 7];
+			STORE_SR(sr);
+			INC_PC(2);
+			break;
+		}
+
+		case 0xf327:	// fsave -(sp)
+			regs->a[7] -= 4;
+			WriteMacInt32(regs->a[7], 0x41000000);	// Idle frame
+			scp->sc_sp = regs->a[7];
+			INC_PC(2);
+			break;
+
+		case 0xf35f:	// frestore (sp)+
+			regs->a[7] += 4;
+			scp->sc_sp = regs->a[7];
+			INC_PC(2);
+			break;
+
+		case 0x4e73: {	// rte
+			uint32 a7 = regs->a[7];
+			uint16 sr = ReadMacInt16(a7);
+			a7 += 2;
+			scp->sc_ps = sr & 0xff;
+			EmulatedSR = sr & 0xe700;
+			scp->sc_pc = ReadMacInt32(a7);
+			a7 += 4;
+			uint16 format = ReadMacInt16(a7) >> 12;
+			a7 += 2;
+			static const int frame_adj[16] = {
+				0, 0, 4, 4, 8, 0, 0, 52, 50, 12, 24, 84, 16, 0, 0, 0
+			};
+			scp->sc_sp = regs->a[7] = a7 + frame_adj[format];
+			break;
+		}
+
+		case 0x4e7a:	// movec cr,x
+			switch (pc[1]) {
+				case 0x0002:	// movec cacr,d0
+					regs->d[0] = 0x3111;
+					break;
+				case 0x1002:	// movec cacr,d1
+					regs->d[1] = 0x3111;
+					break;
+				case 0x0003:	// movec tc,d0
+				case 0x0004:	// movec itt0,d0
+				case 0x0005:	// movec itt1,d0
+				case 0x0006:	// movec dtt0,d0
+				case 0x0007:	// movec dtt1,d0
+				case 0x0806:	// movec urp,d0
+				case 0x0807:	// movec srp,d0
+					regs->d[0] = 0;
+					break;
+				case 0x1000:	// movec sfc,d1
+				case 0x1001:	// movec dfc,d1
+				case 0x1003:	// movec tc,d1
+				case 0x1801:	// movec vbr,d1
+					regs->d[1] = 0;
+					break;
+				case 0x8801:	// movec vbr,a0
+					regs->a[0] = 0;
+					break;
+				case 0x9801:	// movec vbr,a1
+					regs->a[1] = 0;
+					break;
+				default:
+					goto ill;
+			}
+			INC_PC(4);
+			break;
+
+		case 0x4e7b:	// movec x,cr
+			switch (pc[1]) {
+				case 0x1000:	// movec d1,sfc
+				case 0x1001:	// movec d1,dfc
+				case 0x0801:	// movec d0,vbr
+				case 0x1801:	// movec d1,vbr
+					break;
+				case 0x0002:	// movec d0,cacr
+				case 0x1002:	// movec d1,cacr
+					FlushCodeCache(NULL, 0);
+					break;
+				default:
+					goto ill;
+			}
+			INC_PC(4);
+			break;
+
+		case 0xf478:	// cpusha dc
+		case 0xf4f8:	// cpusha dc/ic
+			FlushCodeCache(NULL, 0);
+			INC_PC(2);
+			break;
+
+		default:
+ill:		printf("SIGILL num %d, code %d\n", sig, code);
+			printf(" context %p:\n", scp);
+			printf("  onstack %08x\n", scp->sc_onstack);
+			printf("  sp %08x\n", scp->sc_sp);
+			printf("  fp %08x\n", scp->sc_fp);
+			printf("  pc %08x\n", scp->sc_pc);
+			printf("   opcode %04x\n", opcode);
+			printf("  sr %08x\n", scp->sc_ps);
+			printf(" state %p:\n", state);
+			printf("  flags %d\n", state->ss_flags);
+			for (int i=0; i<8; i++)
+				printf("  d%d %08x\n", i, state->ss_frame.f_regs[i]);
+			for (int i=0; i<8; i++)
+				printf("  a%d %08x\n", i, state->ss_frame.f_regs[i+8]);
+
+			VideoQuitFullScreen();
+#ifdef ENABLE_MON
+			const char *arg[4] = {"mon", "-m", "-r", NULL};
+			mon(3, arg);
+#endif
+			QuitEmulator();
+			break;
+	}
+}
+#endif
+
+
+/*
+ *  Display error alert
+ */
+
+#ifndef CHAMELEON_UNIFIED
+void ErrorAlert(const char *text)
+{
+	printf(GetString(STR_SHELL_ERROR_PREFIX), text);
+#if defined(USE_SDL) && defined(USE_SDL_VIDEO)
+#if SDL_VERSION_ATLEAST(2, 0, 0)
+	VideoQuitFullScreen();
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, GetString(STR_ERROR_ALERT_TITLE), text, NULL);
+#endif
+#endif
+}
+
+
+/*
+ *  Display warning alert
+ */
+
+void WarningAlert(const char *text)
+{
+	printf(GetString(STR_SHELL_WARNING_PREFIX), text);
+#if defined(USE_SDL) && defined(USE_SDL_VIDEO)
+#if SDL_VERSION_ATLEAST(2, 0, 0)
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, GetString(STR_WARNING_ALERT_TITLE), text, NULL);
+#endif
+#endif
+}
+
+
+/*
+ *  Display choice alert
+ */
+
+bool ChoiceAlert(const char *text, const char *pos, const char *neg)
+{
+	printf(GetString(STR_SHELL_WARNING_PREFIX), text);
+	return false;	//!!
+}
+#endif // !CHAMELEON_UNIFIED
