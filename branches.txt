@@ -1,4 +1,5 @@
-# Branches which are merged into "appimage", in this order.
+# Branches whose changes are added to "appimage" and "appimage-release", in this order.
+# Remove a branch once a release of upstream has its changes.
 # Lines starting with # are ignored.
 fix/x86_64-linux-framebuffer
 fix/jit-test-alignment
