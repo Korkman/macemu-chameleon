@@ -1,3 +1,4 @@
 # Branches which are merged into "appimage", in this order.
 # Lines starting with # are ignored.
 fix/x86_64-linux-framebuffer
+fix/jit-test-alignment

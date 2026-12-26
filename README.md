@@ -15,6 +15,7 @@ The workflow runs daily, after a push to `sync`, and when started by hand on the
 | Branch | Problem it fixes |
 |---|---|
 | `fix/x86_64-linux-framebuffer` | On x86_64 Linux, SheepShaver shows a black screen and can crash. |
+| `fix/jit-test-alignment` | On aarch64 Linux, the test of the PowerPC JIT compiler stops with an assertion. |
 
 ## Changing something
 
