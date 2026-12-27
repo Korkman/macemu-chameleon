@@ -37,7 +37,7 @@ public:
 	LauncherApp();
 	~LauncherApp();
 
-	int Run(int argc, char **argv);
+	int Run(int argc, char **argv, const std::string &initial_error = {});
 
 private:
 	void LoadConfig();
@@ -68,7 +68,7 @@ private:
 	void DrawQuitConfirmModal();
 	void DrawLogModal();
 	void DrawDropConfirmModal();
-	void HandleDroppedPath(const std::string &path);
+	void HandleDroppedPath(const std::string &path, bool allow_auto_launch = false);
 	bool HasUnsavedChanges() const;
 
 	void SetStatus(const std::string &msg, bool is_error = false);
@@ -97,6 +97,7 @@ private:
 	bool new_vm_copy_rom_ = true;
 	bool new_vm_create_disk_ = true;
 	int new_vm_disk_mb_ = 512;
+	bool new_vm_disk_sparse_ = false;
 	std::string new_vm_error_;
 
 	// Rename modal state
@@ -130,6 +131,6 @@ private:
 std::string GetBundleAccessDeniedMessage(const std::string &path);
 
 // Runs the unified VM launcher UI and returns the process exit code.
-int RunMacEmuLauncher(int argc, char **argv);
+int RunMacEmuLauncher(int argc, char **argv, const std::string &initial_error = {});
 
 #endif // LAUNCHER_APP_H
