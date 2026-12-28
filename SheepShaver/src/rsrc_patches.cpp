@@ -23,6 +23,9 @@
 #include <string.h>
 
 #include "sysdeps.h"
+
+#include <algorithm>
+
 #include "rsrc_patches.h"
 #include "cpu_emulation.h"
 #include "emul_op.h"
@@ -34,6 +37,7 @@
 #include "audio_defs.h"
 #include "thunks.h"
 #include "video.h"
+#include "nanokernel2.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -89,6 +93,52 @@ static const uint8 sound_input_driver[] = {	// .AppleSoundInput driver header
 	M68K_EMUL_OP_SOUNDIN_CLOSE >> 8, M68K_EMUL_OP_SOUNDIN_CLOSE & 0xff,
 	0x4e, 0x75,							//	rts
 };
+
+
+// One-shot latch so 'gusd' 1 only runs once during boot (before 'boot' 3)
+// and later ResEdit/installer loads cannot mutate the live machine type.
+static bool gusd_checked = false;
+
+void RsrcPatchesReset(void)
+{
+	gusd_checked = false;
+}
+
+#if EMULATED_PPC
+// Change the value of a Gestalt selector that was registered as a plain value.
+// The table is at [[[ExpandMem + $5c]]], entries of 10 bytes: selector.l,
+// value.l, flags.w (bit 0 set = value, not a function).
+static void set_gestalt_value(uint32 selector, uint32 value)
+{
+	uint32 em = ReadMacInt32(0x2b6);				// ExpandMem
+	if (em == 0) {
+		return;
+	}
+	uint32 hdr = ReadMacInt32(em + 0x5c);
+	if (hdr == 0) {
+		return;
+	}
+	uint32 table_handle = ReadMacInt32(hdr);
+	if (table_handle == 0) {
+		return;
+	}
+	uint32 table = ReadMacInt32(table_handle);
+	if (table == 0) {
+		return;
+	}
+	uint32 count = std::min<uint32>(ReadMacInt32(hdr + 4), 1024);
+	for (uint32 i = 0; i < count; i++) {
+		uint32 e = table + i * 10;
+		if (ReadMacInt32(e) == selector) {
+			if ((ReadMacInt16(e + 8) & 1) != 0) {
+				WriteMacInt32(e + 4, value);
+				D(bug("Gestalt %08x set to %d\n", selector, value));
+			}
+			return;
+		}
+	}
+}
+#endif  // EMULATED_PPC
 
 
 /*
@@ -183,6 +233,13 @@ void CheckLoad(uint32 type, int16 id, uint16 *p, uint32 size)
 				p[11] = htons(0x4a81);	// tst.l	d1
 				p[12] = htons(0x670e);	// beq.s	<SysError #dsOldSystem>
 				D(bug(" patch 9 applied\n"));
+#if EMULATED_PPC
+			} else if (size >= 8 && PM(0,0x3d7c) && PM(1,0x4000) && PM(3,0x3d7c) && PM(4,0x0002) && PM(6,0x2d7c) && PM(7,0x6e6c) && PM(8,0x6962)) {
+				// Table of required boot fragments with MPLibrary ('nlib' 2) (9.1 and later):
+				// this System needs NanoKernel 2 services
+				NK2Activate();
+				D(bug(" patch 10 applied\n"));
+#endif
 			}
 			p++;
 		}
@@ -196,6 +253,48 @@ void CheckLoad(uint32 type, int16 id, uint16 *p, uint32 size)
 		if (base) {
 			p16 = (uint16 *)((uintptr)p + base + 6);
 			*p16 = htons(M68K_EMUL_OP_NTRB_17_PATCH2);
+			D(bug(" patch 1 applied\n"));
+		}
+
+#if EMULATED_PPC
+	} else if (type == FOURCC('g','u','s','d') && id == 1 && !gusd_checked) {
+		gusd_checked = true;
+		D(bug("gusd 1 found\n"));
+		// Machine types this System supports: version.w, date.l, count-1.w, then
+		// (type.w, patch set.w) pairs. Mac OS 9.2 dropped the PowerMac 9500 that
+		// SheepShaver presents itself as. If the System doesn't list the current
+		// type but lists the Power Mac G4 (510), whose patches suit SheepShaver,
+		// become that.
+		const int kPowerMacG4 = 510;
+		int mach = ROMMachineType();
+		if (mach > 0 && size >= 8) {
+			uint32 count = std::min<uint32>(ntohs(p[3]) + 1, (size - 8) / 4);
+			bool switch_to_g4 = false;
+			for (uint32 i = 0; i < count; i++) {
+				int m = ntohs(p[4 + 2 * i]);
+				if (m == mach) {
+					switch_to_g4 = false;
+					break;
+				}
+				if (m == kPowerMacG4) {
+					switch_to_g4 = true;
+				}
+			}
+			if (switch_to_g4 && ROMSetMachineType(kPowerMacG4)) {
+				set_gestalt_value(FOURCC('m','a','c','h'), kPowerMacG4);
+				D(bug(" patch 1 applied\n"));
+			}
+		}
+#endif  // EMULATED_PPC
+
+	} else if (type == FOURCC('p','t','c','h') && id == 911 && NK2Active()) {
+		D(bug("ptch 911 found\n"));
+		if (size >= 20 && PM(0,0x7013) && PM(1,0xfe04) && PM(2,0x6600) && PM(3,0x004a) && PM(4,0x2008) && PM(5,0x0280) && PM(6,0x0000) && PM(7,0x0008) && PM(8,0x673e)) {
+			// Install the MP software interrupt handler and trap $AA6B even though the
+			// 68k emulator doesn't report the feature (9.1 and later; MPLibrary needs them)
+			p[2] = htons(M68K_NOP);
+			p[3] = htons(M68K_NOP);
+			p[8] = htons(M68K_NOP);
 			D(bug(" patch 1 applied\n"));
 		}
 
