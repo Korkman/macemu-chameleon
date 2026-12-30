@@ -18,15 +18,20 @@
  *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include "sysdeps.h"
+
 #include <string.h>
 
-#include "sysdeps.h"
 #include "name_registry.h"
 #include "main.h"
 #include "macos_util.h"
 #include "user_strings.h"
 #include "emul_op.h"
 #include "thunks.h"
+#include "prefs.h"
+#include "xlowmem.h"
+#include "cpu_emulation.h"
+#include "usb_uim.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -348,6 +353,23 @@ void DoPatchNameRegistry(void)
 			RegistryPropertyCreate(ethernet.addr(), "driver,AAPL,MacOS,PowerPC", the_ethernet_driver.addr(), sizeof(ethernet_driver));
 			// local-mac-address
 			// max-frame-size 2048
+		}
+
+		// Create "usb": a USB bus driven by SheepShaver's paravirtual UIM
+		// (experimental, "usbuim" pref). The USB Expert loads a UIM for
+		// every entry whose device_type is "usb"; our UIM matches only
+		// USB_UIM_MATCH_NAME, so Apple's OHCI UIM never binds here.
+		SheepRegEntryID usb;
+		if (PrefsFindBool("usbuim") && ReadMacInt32(XLM_USB_UIM) &&
+		    !RegistryCStrEntryCreate(device_tree.addr(), "usb", usb.addr())) {
+			RegistryPropertyCreateStr(usb.addr(), "device_type", "usb");
+			RegistryPropertyCreateStr(usb.addr(), "compatible", USB_UIM_MATCH_NAME);
+			RegistryPropertyCreateStr(usb.addr(), "model", "SheepShaver USB");
+			std::vector<uint8> usb_uim_driver = USBBuildUIMStub();
+			SheepVar the_usb_driver((uint32)usb_uim_driver.size());
+			Host2Mac_memcpy(the_usb_driver.addr(), &usb_uim_driver[0], usb_uim_driver.size());
+			RegistryPropertyCreate(usb.addr(), "driver,AAPL,MacOS,PowerPC", the_usb_driver.addr(), (uint32)usb_uim_driver.size());
+			D(bug("USB UIM entry created\n"));
 		}
 	}
 	D(bug("done.\n"));

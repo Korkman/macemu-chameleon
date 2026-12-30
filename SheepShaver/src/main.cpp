@@ -34,6 +34,8 @@
 #include "disk.h"
 #include "cdrom.h"
 #include "scsi.h"
+#include "scsi_sim.h"
+#include "usb_uim.h"
 #include "video.h"
 #include "audio.h"
 #include "ether.h"
@@ -116,6 +118,9 @@ bool InitAll(const char *vmdir)
 	i16 = PrefsFindInt32("bootdriver");
 	XPRAM[0x137a] = i16 >> 8;
 	XPRAM[0x137b] = i16 & 0xff;
+
+	// Init emulated SCSI bus and apply "bootscsi" startup record to XPRAM
+	ScsiSimInit();
 
 	// Create BootGlobs at top of Mac memory
 	memset(RAMBaseHost + RAMSize - 4096, 0, 4096);
@@ -258,6 +263,11 @@ bool InitAll(const char *vmdir)
 	WriteMacInt32(XLM_ETHER_WPUT, NativeFunction(NATIVE_ETHER_WPUT));
 	WriteMacInt32(XLM_ETHER_RSRV, NativeFunction(NATIVE_ETHER_RSRV));
 	WriteMacInt32(XLM_VIDEO_DOIO, NativeFunction(NATIVE_VIDEO_DO_DRIVER_IO));
+#if EMULATED_PPC
+	WriteMacInt32(XLM_USB_UIM, NativeFunction(NATIVE_USB_UIM));	// USB UIM dispatcher
+#else
+	WriteMacInt32(XLM_USB_UIM, 0);	// needs r11, only available with the PPC emulator
+#endif
 	D(bug("Low Memory initialized\n"));
 
 #if ENABLE_MON
@@ -321,6 +331,8 @@ void ExitAll(void)
 	ExtFSExit();
 
 	// Exit drivers
+	USBExit();
+	ScsiSimExit();
 	SCSIExit();
 	CDROMExit();
 	DiskExit();
