@@ -7,6 +7,8 @@
 #include "imgui_backend.h"
 #include "imgui_file_dialog.h"
 #include "imgui_prefs_ui.h"
+#include "launcher_disk_broker.h"
+#include "launcher_print_spool.h"
 #include "vm_bundle.h"
 #include "vm_process.h"
 
@@ -21,10 +23,13 @@ struct VmEntry {
 	std::shared_ptr<PrefsDocument> prefs = std::make_shared<PrefsDocument>();
 	bool loaded = false;
 	bool missing = false;
+	std::string access_denied_msg;
 	VmProcess process;
 	std::string output_log;
 	bool last_exit_error = false;
 	bool stop_requested = false;
+	LauncherPrintSpool print_spool;
+	LauncherDiskBroker disk_broker;
 };
 
 class LauncherApp {
@@ -32,7 +37,7 @@ public:
 	LauncherApp();
 	~LauncherApp();
 
-	int Run(int argc, char **argv);
+	int Run(int argc, char **argv, const std::string &initial_error = {});
 
 private:
 	void LoadConfig();
@@ -46,6 +51,13 @@ private:
 	bool SaveVmPrefs(VmEntry &vm);
 	void LaunchVm(VmEntry &vm);
 	void StopVm(VmEntry &vm);
+	void ForceStopVm(VmEntry &vm);
+	void OpenForceStopDialog(const VmEntry &vm);
+	void OpenInsertDiskDialogForVm(VmEntry &vm);
+	VmEntry *FindActiveBrokerVm(const std::string &bundle_path);
+	void SendDiskImageToVm(VmEntry &vm, const std::string &path, bool no_follow = false);
+	void PollVmDiskBroker(VmEntry &vm);
+	void HandleVmExited(VmEntry &vm, int exit_code, const std::string &final_out);
 	void PollRunningProcesses();
 	void RevealInFileManager(const std::string &path);
 
@@ -55,9 +67,14 @@ private:
 	void DrawNewVmModal();
 	void DrawRenameModal();
 	void DrawRemoveConfirmModal();
+	void DrawForceStopModal();
 	void DrawQuitConfirmModal();
 	void DrawLogModal();
-	void HandleDroppedPath(const std::string &path);
+	void DrawDropConfirmModal();
+#ifndef __APPLE__
+	void DrawAboutModal();
+#endif
+	void HandleDroppedPath(const std::string &path, bool allow_auto_launch = false);
 	bool HasUnsavedChanges() const;
 
 	void SetStatus(const std::string &msg, bool is_error = false);
@@ -86,6 +103,7 @@ private:
 	bool new_vm_copy_rom_ = true;
 	bool new_vm_create_disk_ = true;
 	int new_vm_disk_mb_ = 512;
+	bool new_vm_disk_sparse_ = true;
 	std::string new_vm_error_;
 
 	// Rename modal state
@@ -98,6 +116,10 @@ private:
 	bool open_remove_modal_ = false;
 	int remove_vm_idx_ = -1;
 
+	// Force stop confirmation modal state
+	bool open_force_stop_modal_ = false;
+	std::string force_stop_bundle_;
+
 	// Quit confirmation modal state
 	bool open_quit_modal_ = false;
 	bool quit_confirmed_ = false;
@@ -105,9 +127,29 @@ private:
 	// VM output log modal state
 	bool open_log_modal_ = false;
 	int log_vm_idx_ = -1;
+
+	// Confirmation modal for disk images dropped onto a sandboxed VM window
+	bool open_drop_confirm_modal_ = false;
+	bool drop_confirm_modal_active_ = false;
+	std::string drop_confirm_vm_bundle_;
+	std::string drop_confirm_vm_name_;
+	std::string drop_confirm_path_;
+
+#ifndef __APPLE__
+	// About modal state
+	bool open_about_modal_ = false;
+	uintptr_t about_icon_tex_ = 0;
+#endif
 };
 
+// Returns a user-facing message if reading `path` (or its bundle `prefs`) fails
+// with a permission error (EACCES/EPERM), or an empty string otherwise.
+std::string GetBundleAccessDeniedMessage(const std::string &path);
+
+// Returns the compile date formatted as YYYYMMDD (derived from __DATE__).
+const char *ChameleonBuildDateYmd();
+
 // Runs the unified VM launcher UI and returns the process exit code.
-int RunMacEmuLauncher(int argc, char **argv);
+int RunMacEmuLauncher(int argc, char **argv, const std::string &initial_error = {});
 
 #endif // LAUNCHER_APP_H

@@ -22,6 +22,7 @@
 #ifndef IMGUI_BACKEND_H
 #define IMGUI_BACKEND_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,13 +61,26 @@ public:
 	// Returns any file/directory paths dropped onto the window since the last call.
 	std::vector<std::string> TakeDroppedPaths();
 
+	// Returns any file/directory paths opened via OS app-level open events
+	// (e.g. macOS application:openFile:) since the last call.
+	std::vector<std::string> TakeOpenedPaths();
+
+	// Probes for OS app-level open-file events delivered at cold launch
+	// (e.g. macOS application:openFile: on SDL2/SDL3) before any window exists.
+	static std::vector<std::string> ProbeStartupOpenedPaths();
+
 	// Opaque native window handle (SDL_Window* for SDL3 backend).
 	void *GetNativeWindowHandle() const;
 
 	void SetWindowTitle(const char *title);
+	void RaiseWindow();
 	void ApplyTheme(ImGuiTheme theme);
 	ImGuiTheme GetTheme() const { return current_theme_; }
 	bool IsSystemDarkTheme() const;
+
+	// Creates/destroys an ImGui-compatible RGBA texture (returns 0 on failure).
+	uintptr_t CreateTextureRGBA(int width, int height, const unsigned char *rgba);
+	void DestroyTexture(uintptr_t tex_id);
 
 private:
 	struct Impl;

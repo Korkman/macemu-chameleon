@@ -21,7 +21,7 @@
 #ifndef UTILS_MACOSX_H
 #define UTILS_MACOSX_H
 
-#ifdef USE_SDL
+#if defined(USE_SDL) && defined(SDL_VERSION_ATLEAST)
 #if SDL_VERSION_ATLEAST(2,0,0)
 void disable_SDL2_macosx_menu_bar_keyboard_shortcuts();
 bool is_fullscreen_osx(SDL_Window * window);
@@ -30,8 +30,13 @@ bool is_fullscreen_osx(SDL_Window * window);
 
 void set_menu_bar_visible_osx(bool visible);
 
+void add_insert_disk_menu_osx(void (*action)(void));
+void activate_app_osx(void);
+
 void set_current_directory();
 
 bool MetalIsAvailable();
+
+bool MacOSXPrintPDFData(const uint8 *pdf_data, size_t pdf_len, const char *job_title);
 
 #endif

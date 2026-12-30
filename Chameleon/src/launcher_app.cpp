@@ -2,31 +2,31 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "launcher_app.h"
+#ifndef __APPLE__
+#include "chameleon_icon_data.h"
+#endif
 #include "imgui_style.h"
 
 #include "imgui.h"
 #include "misc/cpp/imgui_stdlib.h"
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #endif
 
 #include "sysdeps.h"
+#include "ascii_ctype.h"
+#include "disk_generic.h"
 
 #include <algorithm>
-#include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -46,6 +46,53 @@ static std::string PathToUtf8(const fs::path &p)
 #else
 	return p.string();
 #endif
+}
+
+static std::error_code ProbeFileReadable(const fs::path &p)
+{
+	errno = 0;
+#ifdef _WIN32
+	FILE *f = _wfopen(p.c_str(), L"rb");
+#else
+	FILE *f = std::fopen(p.c_str(), "rb");
+#endif
+	if (f) {
+		std::fclose(f);
+		return {};
+	}
+	return std::error_code(errno, std::generic_category());
+}
+
+std::string GetBundleAccessDeniedMessage(const std::string &path)
+{
+	std::error_code ec;
+	fs::path p = Utf8ToPath(path);
+	const bool is_dir = fs::is_directory(p, ec);
+	if (!ec && is_dir) {
+		// On macOS TCC, is_directory() (stat) can succeed on protected folders like
+		// ~/Downloads even when listing them fails with EPERM; constructing a
+		// directory_iterator forces opendir() so `ec` captures the permission error.
+		(void)fs::directory_iterator(p, ec);
+	}
+	if (!ec && is_dir) {
+		fs::path prefs = p / "prefs";
+		std::error_code pe;
+		if (fs::is_regular_file(prefs, pe)) {
+			ec = ProbeFileReadable(prefs);
+		} else {
+			ec = pe;
+		}
+	} else if (!ec && fs::is_regular_file(p, ec)) {
+		ec = ProbeFileReadable(p);
+	}
+	if (ec != std::errc::permission_denied && ec != std::errc::operation_not_permitted) {
+		return {};
+	}
+	std::string msg = "Cannot access '" + path + "': " + ec.message() + ".";
+#ifdef __APPLE__
+	msg += " Grant Chameleon Files & Folders access in System Settings > Privacy & Security.";
+#endif
+	return msg;
 }
 
 static std::string PathToGenericUtf8(const fs::path &p)
@@ -86,16 +133,14 @@ static float CalcArchComboWidth()
 
 static std::string ToLowerStr(std::string s)
 {
-	std::transform(s.begin(), s.end(), s.begin(),
-	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	std::transform(s.begin(), s.end(), s.begin(), AsciiToLower);
 	return s;
 }
 
 static std::string TrimWhitespace(std::string s)
 {
-	auto is_ws = [](unsigned char c) { return std::isspace(c) != 0; };
-	auto first = std::find_if_not(s.begin(), s.end(), is_ws);
-	auto last = std::find_if_not(s.rbegin(), s.rend(), is_ws).base();
+	auto first = std::find_if_not(s.begin(), s.end(), IsAsciiSpace);
+	auto last = std::find_if_not(s.rbegin(), s.rend(), IsAsciiSpace).base();
 	if (first >= last) {
 		return {};
 	}
@@ -203,7 +248,14 @@ static void BeginTransparentChild(const char *id, ImVec2 size)
 }
 
 LauncherApp::LauncherApp() = default;
-LauncherApp::~LauncherApp() = default;
+LauncherApp::~LauncherApp()
+{
+	for (auto &vm : vms_) {
+		if (!vm.process.IsRunning()) {
+			vm.print_spool.Cleanup();
+		}
+	}
+}
 
 std::string LauncherApp::GetConfigPath() const
 {
@@ -221,6 +273,7 @@ void LauncherApp::LoadConfig()
 		return;
 	}
 
+	std::string saved_selected_vm;
 	std::string line;
 	while (std::getline(f, line)) {
 		while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
@@ -241,6 +294,18 @@ void LauncherApp::LoadConfig()
 			backend_.ApplyTheme(val == "light" ? ImGuiTheme::Light : ImGuiTheme::Dark);
 		} else if (key == "vm" && !val.empty()) {
 			AddVmBundle(val, false);
+		} else if (key == "selected_vm" && !val.empty()) {
+			saved_selected_vm = val;
+		}
+	}
+
+	if (!saved_selected_vm.empty()) {
+		std::string canon = CanonicalizeVmDir(saved_selected_vm.c_str());
+		for (int i = 0; i < static_cast<int>(vms_.size()); ++i) {
+			if (vms_[i].bundle_path == canon || vms_[i].bundle_path == saved_selected_vm) {
+				SelectVm(i);
+				break;
+			}
 		}
 	}
 }
@@ -266,6 +331,9 @@ void LauncherApp::SaveConfig() const
 		for (const auto &vm : vms_) {
 			f << "vm " << SanitizeConfigField(vm.bundle_path) << "\n";
 		}
+		if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(vms_.size())) {
+			f << "selected_vm " << SanitizeConfigField(vms_[selected_idx_].bundle_path) << "\n";
+		}
 		f.flush();
 		if (!f) {
 			return;
@@ -284,7 +352,8 @@ void LauncherApp::RefreshVmMetadata(VmEntry &vm)
 	vm.display_name = BundleDisplayName(vm.bundle_path);
 	std::error_code ec;
 	fs::path bundle_p = Utf8ToPath(vm.bundle_path);
-	vm.missing = !fs::is_directory(bundle_p, ec);
+	vm.access_denied_msg = GetBundleAccessDeniedMessage(vm.bundle_path);
+	vm.missing = !vm.access_denied_msg.empty() || !fs::is_directory(bundle_p, ec);
 	if (!vm.prefs) {
 		vm.prefs = std::make_shared<PrefsDocument>();
 	}
@@ -502,6 +571,12 @@ static void ResolveRelativePrefsPathsToAbsolute(PrefsDocument &doc, const fs::pa
 
 void LauncherApp::ImportVmBundle(const std::string &path)
 {
+	std::string denied = GetBundleAccessDeniedMessage(path);
+	if (!denied.empty()) {
+		SetStatus(denied, true);
+		return;
+	}
+
 	std::error_code ec;
 	fs::path p = Utf8ToPath(path);
 	fs::path abs_p = fs::absolute(p, ec);
@@ -704,6 +779,12 @@ void LauncherApp::SelectVm(int index)
 
 bool LauncherApp::SaveVmPrefs(VmEntry &vm)
 {
+	vm.access_denied_msg = GetBundleAccessDeniedMessage(vm.bundle_path);
+	if (!vm.access_denied_msg.empty()) {
+		vm.missing = true;
+		SetStatus(vm.access_denied_msg, true);
+		return false;
+	}
 	std::error_code ec;
 	fs::path bundle_p = Utf8ToPath(vm.bundle_path);
 	if (!fs::is_directory(bundle_p, ec)) {
@@ -815,6 +896,12 @@ void LauncherApp::LaunchVm(VmEntry &vm)
 		return;
 	}
 
+	vm.access_denied_msg = GetBundleAccessDeniedMessage(vm.bundle_path);
+	if (!vm.access_denied_msg.empty()) {
+		vm.missing = true;
+		SetStatus(vm.access_denied_msg, true);
+		return;
+	}
 	std::error_code ec;
 	if (!fs::is_directory(Utf8ToPath(vm.bundle_path), ec)) {
 		vm.missing = true;
@@ -839,6 +926,8 @@ void LauncherApp::LaunchVm(VmEntry &vm)
 	vm.output_log = std::string("# Core: Chameleon (") + (vm.arch == VmArch::PPC ? "PowerPC / SheepShaver" : "68k / Basilisk II") + ")\n";
 
 	VmSandboxConfig sandbox_cfg = BuildVmSandboxConfig(vm);
+	vm.print_spool.StartForSandbox(sandbox_cfg);
+	vm.disk_broker.PrepareForLaunch(sandbox_cfg);
 	std::vector<std::string> launch_args = {
 		self_exe_path_,
 		"--nogui",
@@ -859,11 +948,14 @@ void LauncherApp::LaunchVm(VmEntry &vm)
 
 	std::string sandbox_note;
 	if (!vm.process.Spawn(launch_args, &err, &sandbox_cfg, &sandbox_note)) {
+		vm.disk_broker.Close();
+		vm.print_spool.Cleanup();
 		vm.last_exit_error = true;
 		AppendVmLog(vm.output_log, "Failed to spawn process: " + err + "\n");
 		SetStatus("Failed to launch " + vm.display_name + ": " + err, true);
 		return;
 	}
+	vm.disk_broker.CloseChildFd();
 	AppendVmLog(vm.output_log, "# Sandbox: " + (sandbox_cfg.enabled ? sandbox_note : std::string("disabled")) + "\n");
 	AppendVmLog(vm.output_log, FormatCommandLineForLog(launch_args) + "\n");
 	SetStatus("Launched " + vm.display_name + ".");
@@ -876,7 +968,117 @@ void LauncherApp::StopVm(VmEntry &vm)
 	}
 	vm.stop_requested = true;
 	vm.process.Terminate();
-	SetStatus("Sent stop signal to " + vm.display_name + ".");
+	SetStatus("Sent stop request to " + vm.display_name + ".");
+}
+
+void LauncherApp::ForceStopVm(VmEntry &vm)
+{
+	if (!vm.process.IsRunning()) {
+		return;
+	}
+	vm.stop_requested = true;
+	vm.process.Kill();
+	SetStatus("Forcing " + vm.display_name + " to stop.");
+}
+
+void LauncherApp::OpenForceStopDialog(const VmEntry &vm)
+{
+	force_stop_bundle_ = vm.bundle_path;
+	open_force_stop_modal_ = true;
+}
+
+VmEntry *LauncherApp::FindActiveBrokerVm(const std::string &bundle_path)
+{
+	for (auto &vm : vms_) {
+		if (vm.bundle_path == bundle_path && vm.process.IsRunning() && vm.disk_broker.IsActive()) {
+			return &vm;
+		}
+	}
+	return nullptr;
+}
+
+void LauncherApp::SendDiskImageToVm(VmEntry &vm, const std::string &path, bool no_follow)
+{
+	std::string err;
+	if (vm.disk_broker.SendDiskImage(path, &err, no_follow)) {
+		std::string fname = PathToUtf8(Utf8ToPath(path).filename());
+		SetStatus("Sent " + (fname.empty() ? path : fname) + " to " + vm.display_name + ".");
+	} else {
+		SetStatus("Failed to insert disk into " + vm.display_name + ": " + err, true);
+	}
+}
+
+void LauncherApp::OpenInsertDiskDialogForVm(VmEntry &vm)
+{
+	if (dialogs_.IsOpen() || !vm.process.IsRunning() || !vm.disk_broker.IsActive()) {
+		return;
+	}
+	const std::string bundle_path = vm.bundle_path;
+	dialogs_.OpenFile(
+		backend_.GetNativeWindowHandle(),
+		bundle_path,
+		{{"Disk Images", "dsk;img;image;hfv;iso;cdr;toast;dmg"}, {"All Files", "*"}},
+		[this, bundle_path](const std::string &selected) {
+			if (VmEntry *target = FindActiveBrokerVm(bundle_path)) {
+				SendDiskImageToVm(*target, selected);
+			}
+		});
+}
+
+void LauncherApp::PollVmDiskBroker(VmEntry &vm)
+{
+	LauncherDiskBroker::Request req;
+	if (!vm.disk_broker.PollRequest(req)) {
+		return;
+	}
+	if (req.type == LauncherDiskBroker::Request::Type::PickDialog) {
+		backend_.RaiseWindow();
+		OpenInsertDiskDialogForVm(vm);
+		return;
+	}
+	if (req.type != LauncherDiskBroker::Request::Type::DropPath ||
+	    dialogs_.IsOpen() || open_drop_confirm_modal_ || drop_confirm_modal_active_) {
+		return;
+	}
+	std::error_code ec;
+	fs::path canon = fs::canonical(Utf8ToPath(req.path), ec);
+	if (ec || !fs::is_regular_file(canon, ec)) {
+		return;
+	}
+	drop_confirm_vm_bundle_ = vm.bundle_path;
+	drop_confirm_vm_name_ = vm.display_name;
+	drop_confirm_path_ = PathToUtf8(canon);
+	open_drop_confirm_modal_ = true;
+	backend_.RaiseWindow();
+}
+
+void LauncherApp::HandleVmExited(VmEntry &vm, int exit_code, const std::string &final_out)
+{
+	vm.disk_broker.Close();
+	vm.print_spool.Poll(vm.display_name, true);
+	vm.print_spool.Cleanup();
+	AppendVmLog(vm.output_log, final_out);
+	if (!vm.output_log.empty() && vm.output_log.back() != '\n') {
+		vm.output_log.push_back('\n');
+	}
+	AppendVmLog(vm.output_log, "[Process exited with code " + std::to_string(exit_code) + "]\n");
+
+	bool was_stopped = vm.stop_requested;
+	vm.stop_requested = false;
+	if (was_stopped) {
+		SetStatus(vm.display_name + " stopped.");
+		return;
+	}
+	std::string err_line = ExtractLastErrorLine(vm.output_log);
+	if (exit_code == 0 && err_line.empty()) {
+		SetStatus(vm.display_name + " exited.");
+		return;
+	}
+	vm.last_exit_error = true;
+	if (err_line.empty()) {
+		err_line = "exited with code " + std::to_string(exit_code);
+	}
+	SetStatus(vm.display_name + ": " + err_line + " (click Log for details)", true);
 }
 
 void LauncherApp::PollRunningProcesses()
@@ -886,31 +1088,12 @@ void LauncherApp::PollRunningProcesses()
 			continue;
 		}
 		AppendVmLog(vm.output_log, vm.process.ReadOutput());
+		vm.print_spool.Poll(vm.display_name, false);
+		PollVmDiskBroker(vm);
 		int exit_code = 0;
 		std::string final_out;
 		if (vm.process.PollExited(&exit_code, &final_out)) {
-			AppendVmLog(vm.output_log, final_out);
-			if (!vm.output_log.empty() && vm.output_log.back() != '\n') {
-				vm.output_log.push_back('\n');
-			}
-			AppendVmLog(vm.output_log, "[Process exited with code " + std::to_string(exit_code) + "]\n");
-
-			bool was_stopped = vm.stop_requested;
-			vm.stop_requested = false;
-			if (was_stopped) {
-				SetStatus(vm.display_name + " stopped.");
-			} else {
-				std::string err_line = ExtractLastErrorLine(vm.output_log);
-				if (exit_code != 0 || !err_line.empty()) {
-					vm.last_exit_error = true;
-					std::string summary = !err_line.empty()
-						? err_line
-						: ("exited with code " + std::to_string(exit_code));
-					SetStatus(vm.display_name + ": " + summary + " (click Log for details)", true);
-				} else {
-					SetStatus(vm.display_name + " exited.");
-				}
-			}
+			HandleVmExited(vm, exit_code, final_out);
 		}
 	}
 }
@@ -935,14 +1118,30 @@ bool LauncherApp::HasUnsavedChanges() const
 	return false;
 }
 
-void LauncherApp::HandleDroppedPath(const std::string &path)
+void LauncherApp::HandleDroppedPath(const std::string &path, bool allow_auto_launch)
 {
 	std::error_code ec;
 	fs::path p = Utf8ToPath(path);
 
-	// Directories (VM bundles, downloaded setups with BasiliskII_prefs, or raw ROM+disk folders)
-	if (fs::is_directory(p, ec)) {
+	// Directories (VM bundles, downloaded setups with BasiliskII_prefs, or raw ROM+disk folders),
+	// except SparseBundle disk images which fall through to media attachment below.
+	const bool is_sparsebundle = fs::is_directory(p, ec) &&
+		disk_sparsebundle_inspect(path.c_str(), nullptr, nullptr);
+	if (fs::is_directory(p, ec) && !is_sparsebundle) {
+		const bool can_auto_launch = allow_auto_launch &&
+		                             IsVmBundleDir(path.c_str()) &&
+		                             GetBundleAccessDeniedMessage(path).empty();
 		ImportVmBundle(path);
+		if (can_auto_launch &&
+		    selected_idx_ >= 0 && selected_idx_ < static_cast<int>(vms_.size())) {
+			auto &vm = vms_[selected_idx_];
+			std::error_code eq_ec;
+			if (!vm.missing && !vm.process.IsRunning() &&
+			    fs::equivalent(Utf8ToPath(vm.bundle_path), p, eq_ec) &&
+			    vm.prefs->GetBool("nogui", false)) {
+				LaunchVm(vm);
+			}
+		}
 		return;
 	}
 
@@ -955,9 +1154,20 @@ void LauncherApp::HandleDroppedPath(const std::string &path)
 		}
 	}
 
-	// If a VM is selected and not running, attach dropped disk/CD/ROM images directly
+	// If a VM is selected, either hot-insert into a running VM or attach to prefs when stopped
 	if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(vms_.size())) {
 		auto &vm = vms_[selected_idx_];
+		if (!vm.missing && vm.process.IsRunning() && fs::is_regular_file(p, ec)) {
+			std::string ext_lc = ToLowerStr(PathToUtf8(p.extension()));
+			if (IsDiskImageExt(ext_lc) || IsCdromImageExt(ext_lc) || ext_lc == ".image" || ext_lc == ".bin") {
+				if (vm.disk_broker.IsActive()) {
+					SendDiskImageToVm(vm, path);
+				} else {
+					SetStatus("Drop disk images onto the running VM window to insert them.", false);
+				}
+				return;
+			}
+		}
 		if (!vm.missing && !vm.process.IsRunning()) {
 			std::string attach_msg;
 			if (AttachDroppedMediaToPrefs(*vm.prefs, vm.bundle_path, path, &attach_msg)) {
@@ -967,6 +1177,11 @@ void LauncherApp::HandleDroppedPath(const std::string &path)
 				return;
 			}
 		}
+	}
+
+	if (is_sparsebundle) {
+		SetStatus("Select a stopped VM to attach this sparse bundle.", true);
+		return;
 	}
 
 	ImportVmBundle(path);
@@ -979,10 +1194,90 @@ void LauncherApp::SetStatus(const std::string &msg, bool is_error)
 	status_until_ = ImGui::GetTime() + 5.0;
 }
 
-int LauncherApp::Run(int argc, char **argv)
+static constexpr const char *kLauncherWindowTitle = "Chameleon - Basilisk II & SheepShaver";
+
+#ifdef _WIN32
+static constexpr const wchar_t *kLauncherInstanceMutexName = L"Local\\ChameleonLauncherSingleInstance";
+
+static void FocusExistingLauncherWindow()
 {
+	HWND hwnd = nullptr;
+	// Retry briefly in case the primary instance acquired the mutex moments ago
+	// and has not finished creating its SDL window yet.
+	for (int attempt = 0; attempt < 6; ++attempt) {
+		hwnd = FindWindowA("SDL_app", kLauncherWindowTitle);
+		if (hwnd) {
+			break;
+		}
+		Sleep(50);
+	}
+	if (!hwnd || !IsWindow(hwnd)) {
+		return;
+	}
+
+	if (IsIconic(hwnd)) {
+		ShowWindowAsync(hwnd, SW_RESTORE);
+	} else if (!IsWindowVisible(hwnd)) {
+		ShowWindowAsync(hwnd, SW_SHOW);
+	}
+
+	HWND target = GetLastActivePopup(hwnd);
+	SetForegroundWindow((target && IsWindow(target)) ? target : hwnd);
+}
+
+class Win32SingleInstanceGuard {
+public:
+	Win32SingleInstanceGuard()
+	{
+		// lpMutexAttributes == nullptr ensures bInheritHandle == FALSE so child
+		// VM processes spawned by the launcher cannot inherit the mutex handle.
+		mutex_ = CreateMutexW(nullptr, FALSE, kLauncherInstanceMutexName);
+		if (!mutex_) {
+			is_primary_ = (GetLastError() != ERROR_ACCESS_DENIED);
+		} else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+			Release();
+			is_primary_ = false;
+		} else {
+			is_primary_ = true;
+		}
+	}
+
+	~Win32SingleInstanceGuard()
+	{
+		Release();
+	}
+
+	Win32SingleInstanceGuard(const Win32SingleInstanceGuard &) = delete;
+	Win32SingleInstanceGuard &operator=(const Win32SingleInstanceGuard &) = delete;
+
+	bool IsPrimary() const { return is_primary_; }
+
+	void Release()
+	{
+		if (mutex_) {
+			CloseHandle(mutex_);
+			mutex_ = nullptr;
+		}
+	}
+
+private:
+	HANDLE mutex_ = nullptr;
+	bool is_primary_ = true;
+};
+#endif
+
+int LauncherApp::Run(int argc, char **argv, const std::string &initial_error)
+{
+#ifdef _WIN32
+	Win32SingleInstanceGuard single_instance;
+	if (!single_instance.IsPrimary()) {
+		FocusExistingLauncherWindow();
+		return 0;
+	}
+#endif
+
 	ImGuiBackendConfig cfg;
-	cfg.title = "Chameleon - Basilisk II & SheepShaver";
+	cfg.title = kLauncherWindowTitle;
 	cfg.width = 1120;
 	cfg.height = 700;
 	cfg.min_width = 860;
@@ -1001,12 +1296,13 @@ int LauncherApp::Run(int argc, char **argv)
 	LoadConfig();
 
 	for (int i = 1; i < argc; ++i) {
-		if (!argv[i] || std::strcmp(argv[i], "--launcher") == 0) {
+		if (!argv[i] || argv[i][0] == '-') {
 			continue;
 		}
-		if (IsVmBundleDir(argv[i])) {
-			AddVmBundle(argv[i], true);
-		}
+		HandleDroppedPath(argv[i]);
+	}
+	if (!initial_error.empty()) {
+		SetStatus(initial_error, true);
 	}
 	if (selected_idx_ < 0 && !vms_.empty()) {
 		SelectVm(0);
@@ -1024,7 +1320,10 @@ int LauncherApp::Run(int argc, char **argv)
 		}
 
 		for (const auto &dropped : backend_.TakeDroppedPaths()) {
-			HandleDroppedPath(dropped);
+			HandleDroppedPath(dropped, /*allow_auto_launch=*/false);
+		}
+		for (const auto &opened : backend_.TakeOpenedPaths()) {
+			HandleDroppedPath(opened, /*allow_auto_launch=*/true);
 		}
 
 		dialogs_.PumpCallbacks();
@@ -1036,9 +1335,19 @@ int LauncherApp::Run(int argc, char **argv)
 	}
 
 	SaveConfig();
+#ifdef _WIN32
+	single_instance.Release();
+#endif
 	for (auto &vm : vms_) {
+		vm.disk_broker.Close();
 		vm.process.Close();
 	}
+#ifndef __APPLE__
+	if (about_icon_tex_ != 0) {
+		backend_.DestroyTexture(about_icon_tex_);
+		about_icon_tex_ = 0;
+	}
+#endif
 	backend_.Shutdown();
 	return 0;
 }
@@ -1086,21 +1395,18 @@ void LauncherApp::DrawUi()
 				SaveVmPrefs(vm);
 			}
 		}
-		if (!io.WantTextInput &&
-		    (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) &&
-		    selected_idx_ >= 0 && selected_idx_ < static_cast<int>(vms_.size())) {
-			if (!vms_[selected_idx_].process.IsRunning()) {
-				remove_vm_idx_ = selected_idx_;
-				open_remove_modal_ = true;
-			}
-		}
 	}
 
 	DrawNewVmModal();
 	DrawRenameModal();
 	DrawRemoveConfirmModal();
+	DrawForceStopModal();
 	DrawQuitConfirmModal();
 	DrawLogModal();
+	DrawDropConfirmModal();
+#ifndef __APPLE__
+	DrawAboutModal();
+#endif
 }
 
 void LauncherApp::DrawVmLibraryPane()
@@ -1108,6 +1414,13 @@ void LauncherApp::DrawVmLibraryPane()
 	const float ui_s = UiScale();
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted("Virtual Machines");
+#ifndef __APPLE__
+	const float about_w = ImGui::CalcTextSize("About").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	ImGui::SameLine(ImGui::GetContentRegionMax().x - about_w);
+	if (ImGui::Button("About", ImVec2(about_w, 0.0f))) {
+		open_about_modal_ = true;
+	}
+#endif
 
 	ImGui::Spacing();
 	ImGui::SetNextItemWidth(-1.0f);
@@ -1118,7 +1431,8 @@ void LauncherApp::DrawVmLibraryPane()
 	ImGui::BeginChild("##VmListScroll", ImVec2(0.0f, -footer_h), ImGuiChildFlags_None);
 
 	const std::string filter_lc = ToLowerStr(search_filter_);
-	int swap_a = -1, swap_b = -1;
+	int move_src = -1, move_dst = -1;
+	float last_row_max_y = -1.0f;
 
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	const float line_h = ImGui::GetTextLineHeight();
@@ -1142,11 +1456,24 @@ void LauncherApp::DrawVmLibraryPane()
 		}
 
 		if (ImGui::Selectable("##vm_row", selected, 0, ImVec2(avail_w, row_h))) {
-			SelectVm(i);
+			if (selected_idx_ != i) {
+				SelectVm(i);
+				SaveConfig();
+			}
 		}
 
 		if (selected) {
 			ImGui::PopStyleColor(2);
+		}
+		last_row_max_y = ImGui::GetItemRectMax().y;
+
+		if (filter_lc.empty()) {
+			if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
+				ImGui::SetDragDropPayload("MACEMU_VM_IDX", &i, sizeof(int));
+				ImGui::TextUnformatted(vm.display_name.c_str());
+				ImGui::EndDragDropSource();
+			}
+			HandleDragDropReorderTarget("MACEMU_VM_IDX", i, ui_s, move_src, move_dst);
 		}
 
 		if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0) && !vm.missing) {
@@ -1159,8 +1486,14 @@ void LauncherApp::DrawVmLibraryPane()
 					LaunchVm(vm);
 				}
 			} else {
+				if (vm.disk_broker.IsActive() && ImGui::MenuItem("Insert Disk Image...")) {
+					OpenInsertDiskDialogForVm(vm);
+				}
 				if (ImGui::MenuItem("Stop Virtual Machine")) {
 					StopVm(vm);
+				}
+				if (ImGui::MenuItem("Force Stop...")) {
+					OpenForceStopDialog(vm);
 				}
 			}
 			ImGui::Separator();
@@ -1183,12 +1516,12 @@ void LauncherApp::DrawVmLibraryPane()
 			}
 			ImGui::Separator();
 			if (ImGui::MenuItem("Move Up", nullptr, false, i > 0)) {
-				swap_a = i;
-				swap_b = i - 1;
+				move_src = i;
+				move_dst = i - 1;
 			}
 			if (ImGui::MenuItem("Move Down", nullptr, false, i + 1 < static_cast<int>(vms_.size()))) {
-				swap_a = i;
-				swap_b = i + 1;
+				move_src = i;
+				move_dst = i + 1;
 			}
 			ImGui::Separator();
 			if (ImGui::MenuItem("Remove from List...", nullptr, false, !is_running)) {
@@ -1222,7 +1555,8 @@ void LauncherApp::DrawVmLibraryPane()
 		ImVec2 pill_min(pos.x + pad_x, sub_y);
 		ImVec2 pill_max(pill_min.x + pill_w, pill_min.y + pill_h);
 		ImU32 pill_bg = selected
-			? IM_COL32(255, 255, 255, 48)
+			? (is_68k ? IM_COL32(255, 255, 255, 48)
+			          : (is_dark ? IM_COL32(132, 74, 184, 255) : IM_COL32(120, 56, 176, 255)))
 			: (is_dark
 				? (is_68k ? IM_COL32(48, 118, 200, 220) : IM_COL32(132, 74, 184, 220))
 				: (is_68k ? IM_COL32(36, 108, 196, 255) : IM_COL32(120, 56, 176, 255)));
@@ -1235,7 +1569,7 @@ void LauncherApp::DrawVmLibraryPane()
 		const float sub_x = pill_max.x + 8.0f * ui_s;
 		if (vm.missing) {
 			ImU32 miss_col = selected ? IM_COL32(255, 190, 190, 255) : ImGui::ColorConvertFloat4ToU32(sem.error);
-			dl->AddText(ImVec2(sub_x, pill_min.y + 1.0f * ui_s), miss_col, "Missing");
+			dl->AddText(ImVec2(sub_x, pill_min.y + 1.0f * ui_s), miss_col, vm.access_denied_msg.empty() ? "Missing" : "No access");
 		} else if (is_running) {
 			ImU32 run_col = selected ? IM_COL32(140, 255, 175, 255) : ImGui::ColorConvertFloat4ToU32(sem.success);
 			dl->AddCircleFilled(ImVec2(sub_x + 4.0f * ui_s, pill_min.y + pill_h * 0.5f), 3.5f * ui_s, run_col);
@@ -1248,14 +1582,28 @@ void LauncherApp::DrawVmLibraryPane()
 		ImGui::PopID();
 	}
 
-	if (swap_a >= 0 && swap_b >= 0 &&
-	    swap_a < static_cast<int>(vms_.size()) && swap_b < static_cast<int>(vms_.size())) {
-		std::swap(vms_[swap_a], vms_[swap_b]);
+	if (filter_lc.empty() && !vms_.empty()) {
+		ImVec2 rem = ImGui::GetContentRegionAvail();
+		if (rem.y > 0.0f) {
+			ImGui::Dummy(ImVec2(rem.x, rem.y));
+			HandleDragDropReorderTarget("MACEMU_VM_IDX", static_cast<int>(vms_.size()) - 1,
+			                            ui_s, move_src, move_dst,
+			                            (last_row_max_y >= 0.0f) ? last_row_max_y : ImGui::GetItemRectMin().y);
+		}
+	}
+
+	if (move_src >= 0 && move_dst >= 0 && move_src != move_dst &&
+	    move_src < static_cast<int>(vms_.size()) && move_dst < static_cast<int>(vms_.size())) {
+		const int lo = std::min(move_src, move_dst);
+		const int hi = std::max(move_src, move_dst);
+		const int mid = (move_src < move_dst) ? (move_src + 1) : move_src;
+		std::rotate(vms_.begin() + lo, vms_.begin() + mid, vms_.begin() + hi + 1);
+		const int step = (move_src < move_dst) ? -1 : 1;
 		for (int *idx : {&selected_idx_, &rename_vm_idx_, &remove_vm_idx_, &log_vm_idx_}) {
-			if (*idx == swap_a) {
-				*idx = swap_b;
-			} else if (*idx == swap_b) {
-				*idx = swap_a;
+			if (*idx == move_src) {
+				*idx = move_dst;
+			} else if (*idx >= lo && *idx <= hi) {
+				*idx += step;
 			}
 		}
 		SaveConfig();
@@ -1355,12 +1703,22 @@ void LauncherApp::DrawVmWorkspacePane()
 	                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	{
 		// Row 1: VM title + status on left (clipped), action buttons on right
+		const bool show_insert_disk = is_running && vm.disk_broker.IsActive();
+		const bool show_force_stop = is_running && vm.stop_requested;
 		const float btn_log_w = 56.0f * ui_s;
 		const float btn_reload_w = 74.0f * ui_s;
 		const float btn_save_w = 76.0f * ui_s;
-		const float btn_launch_w = 104.0f * ui_s;
+		const float btn_insert_w = 104.0f * ui_s;
+		const float btn_launch_w = show_force_stop
+			? std::max(104.0f * ui_s, ImGui::CalcTextSize("Force Stop...").x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f * ui_s)
+			: 104.0f * ui_s;
 		const float sp = ImGui::GetStyle().ItemSpacing.x;
-		const float right_w = btn_log_w + btn_reload_w + btn_save_w + btn_launch_w + sp * 3.0f;
+		float right_w = btn_log_w + btn_launch_w + sp;
+		if (!is_running) {
+			right_w += btn_reload_w + btn_save_w + sp * 2.0f;
+		} else if (show_insert_disk) {
+			right_w += btn_insert_w + sp;
+		}
 		const float content_right = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
 		const float right_x = std::max(ImGui::GetStyle().WindowPadding.x + 80.0f * ui_s,
 		                               content_right - right_w);
@@ -1374,7 +1732,7 @@ void LauncherApp::DrawVmWorkspacePane()
 			ImGui::TextColored(SuccessTextCol(), "(Running - read-only)");
 		} else if (vm.missing) {
 			ImGui::SameLine();
-			ImGui::TextColored(ErrorTextCol(), "(Bundle missing)");
+			ImGui::TextColored(ErrorTextCol(), vm.access_denied_msg.empty() ? "(Bundle missing)" : "(Permission denied)");
 		}
 		ImGui::EndChild();
 
@@ -1391,22 +1749,34 @@ void LauncherApp::DrawVmWorkspacePane()
 			ImGui::SetTooltip("View stdout/stderr output from the emulator");
 		}
 
-		ImGui::SameLine();
-		ImGui::BeginDisabled(is_running);
-		if (ImGui::Button(vm.prefs->IsDirty() ? "Revert" : "Reload", ImVec2(btn_reload_w, 0.0f))) {
-			vm.loaded = false;
-			RefreshVmMetadata(vm);
-			prefs_panel_.ResetTransientState();
-			SetStatus(vm.missing ? "VM bundle is still missing on disk." : "Reloaded settings from disk.", vm.missing);
-		}
-		ImGui::EndDisabled();
+		if (!is_running) {
+			ImGui::SameLine();
+			if (ImGui::Button(vm.prefs->IsDirty() ? "Revert" : "Reload", ImVec2(btn_reload_w, 0.0f))) {
+				vm.loaded = false;
+				RefreshVmMetadata(vm);
+				prefs_panel_.ResetTransientState();
+				if (!vm.access_denied_msg.empty()) {
+					SetStatus(vm.access_denied_msg, true);
+				} else {
+					SetStatus(vm.missing ? "VM bundle is still missing on disk." : "Reloaded settings from disk.", vm.missing);
+				}
+			}
 
-		ImGui::SameLine();
-		ImGui::BeginDisabled(read_only || !vm.prefs->IsDirty());
-		if (ImGui::Button("Save", ImVec2(btn_save_w, 0.0f))) {
-			SaveVmPrefs(vm);
+			ImGui::SameLine();
+			ImGui::BeginDisabled(read_only || !vm.prefs->IsDirty());
+			if (ImGui::Button("Save", ImVec2(btn_save_w, 0.0f))) {
+				SaveVmPrefs(vm);
+			}
+			ImGui::EndDisabled();
+		} else if (show_insert_disk) {
+			ImGui::SameLine();
+			if (ImGui::Button("Insert Disk...", ImVec2(btn_insert_w, 0.0f))) {
+				OpenInsertDiskDialogForVm(vm);
+			}
+			if (ImGui::IsItemHovered(kTooltipHoverFlags)) {
+				ImGui::SetTooltip("Insert a floppy or CD-ROM image into the running VM");
+			}
 		}
-		ImGui::EndDisabled();
 
 		ImGui::SameLine();
 		if (!is_running) {
@@ -1415,6 +1785,23 @@ void LauncherApp::DrawVmWorkspacePane()
 				LaunchVm(vm);
 			}
 			ImGui::EndDisabled();
+			if (vm.missing && ImGui::IsItemHovered(kTooltipHoverFlags | ImGuiHoveredFlags_AllowWhenDisabled)) {
+				if (!vm.access_denied_msg.empty()) {
+					ImGui::SetTooltip("%s\nClick Reload after granting access.",
+					                  vm.access_denied_msg.c_str());
+				} else {
+					ImGui::SetTooltip("VM bundle cannot be found on disk:\n%s", vm.bundle_path.c_str());
+				}
+			}
+		} else if (show_force_stop) {
+			// Stop asks the guest to shut down (power key); a frozen guest will not
+			// respond, so offer a force-stop option after the first Stop click.
+			if (DrawDangerButton("Force Stop...", ImVec2(btn_launch_w, 0.0f))) {
+				OpenForceStopDialog(vm);
+			}
+			if (ImGui::IsItemHovered(kTooltipHoverFlags)) {
+				ImGui::SetTooltip("Immediately terminate the VM process without shutting down the guest OS");
+			}
 		} else {
 			if (DrawDangerButton("Stop", ImVec2(btn_launch_w, 0.0f))) {
 				StopVm(vm);
@@ -1505,15 +1892,18 @@ void LauncherApp::DrawNewVmModal()
 	}
 
 	ImGui::Separator();
-	ImGui::TextUnformatted("ROM File (Optional)");
+	ImGui::TextUnformatted("ROM File");
 	ImGui::SetNextItemWidth(-104.0f * ui_s);
-	ImGui::InputText("##new_vm_rom", &new_vm_rom_path_);
+	if (ImGui::InputText("##new_vm_rom", &new_vm_rom_path_)) {
+		new_vm_error_.clear();
+	}
 	ImGui::SameLine();
 	if (ImGui::Button("Browse...##newrom", ImVec2(-1.0f, 0.0f))) {
 		dialogs_.OpenFile(backend_.GetNativeWindowHandle(), new_vm_parent_dir_,
 		                  {{"Mac ROM Files", "rom;ROM;bin"}, {"All Files", "*"}},
 		                  [this](const std::string &p) {
 			                  new_vm_rom_path_ = p;
+			                  new_vm_error_.clear();
 			                  RomInspection info = InspectRomFile(p);
 			                  if (info.readable && info.detected_arch == VmArch::M68k) {
 				                  new_vm_arch_idx_ = 0;
@@ -1522,15 +1912,23 @@ void LauncherApp::DrawNewVmModal()
 			                  }
 		                  });
 	}
-	if (!new_vm_rom_path_.empty()) {
-		ImGui::Checkbox("Copy ROM into VM bundle", &new_vm_copy_rom_);
-	}
+	ImGui::Checkbox("Copy ROM into VM bundle", &new_vm_copy_rom_);
 
 	ImGui::Checkbox("Create initial blank disk image", &new_vm_create_disk_);
 	if (new_vm_create_disk_) {
 		ImGui::SetNextItemWidth(140.0f * ui_s);
 		ImGui::InputInt("Disk Size (MB)", &new_vm_disk_mb_, 64, 256);
 		new_vm_disk_mb_ = std::clamp(new_vm_disk_mb_, 8, 32768);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Disk Format:");
+		ImGui::SameLine();
+		if (ImGui::RadioButton("Sparse Bundle (.sparsebundle)", new_vm_disk_sparse_)) {
+			new_vm_disk_sparse_ = true;
+		}
+		ImGui::SameLine();
+		if (ImGui::RadioButton("Fixed Size (.dsk)", !new_vm_disk_sparse_)) {
+			new_vm_disk_sparse_ = false;
+		}
 	}
 
 	DrawErrorText(new_vm_error_);
@@ -1547,6 +1945,10 @@ void LauncherApp::DrawNewVmModal()
 			new_vm_error_ = "Please enter a valid VM name (no slashes or '..').";
 		} else if (trimmed_loc.empty()) {
 			new_vm_error_ = "Please provide a location folder.";
+		} else if (trimmed_rom.empty()) {
+			new_vm_error_ = "Please select a Macintosh ROM file.";
+		} else if (!InspectRomFile(trimmed_rom).readable) {
+			new_vm_error_ = "Selected ROM file was not found or is unreadable.";
 		} else {
 			std::string ext = (new_vm_arch_idx_ == 0) ? ".b2vm" : ".sheepvm";
 			fs::path bundle = Utf8ToPath(trimmed_loc) / Utf8ToPath(trimmed_name + ext);
@@ -1562,27 +1964,26 @@ void LauncherApp::DrawNewVmModal()
 				doc.PopulateDefaults(arch);
 
 				bool ok = true;
-				if (!trimmed_rom.empty()) {
-					fs::path src_rom = Utf8ToPath(trimmed_rom);
-					if (new_vm_copy_rom_) {
-						fs::path dst_rom = bundle / src_rom.filename();
-						fs::copy_file(src_rom, dst_rom, fs::copy_options::overwrite_existing, ec);
-						if (ec) {
-							new_vm_error_ = "Failed to copy ROM file: " + ec.message();
-							ok = false;
-						} else {
-							doc.SetString("rom", PathToUtf8(dst_rom.filename()));
-						}
+				fs::path src_rom = Utf8ToPath(trimmed_rom);
+				if (new_vm_copy_rom_) {
+					fs::path dst_rom = bundle / src_rom.filename();
+					fs::copy_file(src_rom, dst_rom, fs::copy_options::overwrite_existing, ec);
+					if (ec) {
+						new_vm_error_ = "Failed to copy ROM file: " + ec.message();
+						ok = false;
 					} else {
-						doc.SetString("rom", trimmed_rom);
+						doc.SetString("rom", PathToUtf8(dst_rom.filename()));
 					}
+				} else {
+					doc.SetString("rom", trimmed_rom);
 				}
 
 				if (ok && new_vm_create_disk_) {
-					fs::path dsk = bundle / "MacOS.dsk";
+					const char *disk_name = new_vm_disk_sparse_ ? "MacOS.sparsebundle" : "MacOS.dsk";
 					std::string derr;
-					if (CreateRawDiskImage(PathToUtf8(dsk), static_cast<uint64_t>(new_vm_disk_mb_), &derr)) {
-						doc.SetStrings("disk", {"MacOS.dsk"});
+					if (CreateDiskImage(PathToUtf8(bundle / disk_name), static_cast<uint64_t>(new_vm_disk_mb_),
+					                    new_vm_disk_sparse_, &derr)) {
+						doc.SetStrings("disk", {disk_name});
 					} else {
 						new_vm_error_ = "Failed to create disk image: " + derr;
 						ok = false;
@@ -1731,6 +2132,51 @@ void LauncherApp::DrawRemoveConfirmModal()
 	ImGui::EndPopup();
 }
 
+void LauncherApp::DrawForceStopModal()
+{
+	if (!BeginCenteredModal("Force Stop", open_force_stop_modal_, 440.0f)) {
+		return;
+	}
+	const float ui_s = UiScale();
+
+	VmEntry *vm = nullptr;
+	for (auto &entry : vms_) {
+		if (entry.bundle_path == force_stop_bundle_) {
+			vm = &entry;
+			break;
+		}
+	}
+	if (!vm || !vm->process.IsRunning()) {
+		force_stop_bundle_.clear();
+		ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+		return;
+	}
+
+	ImGui::TextWrapped("Force stop '%s'?", vm->display_name.c_str());
+	ImGui::Spacing();
+	ImGui::TextWrapped("The virtual machine will be terminated immediately and any unsaved work will be lost.");
+	ImGui::Spacing();
+	ImGui::Separator();
+	ImGui::Spacing();
+
+	const float force_btn_w = std::max(
+		110.0f * ui_s,
+		ImGui::CalcTextSize("Force Stop").x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f * ui_s);
+	if (DrawDangerButton("Force Stop", ImVec2(force_btn_w, 0.0f))) {
+		ForceStopVm(*vm);
+		force_stop_bundle_.clear();
+		ImGui::CloseCurrentPopup();
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("Cancel", ImVec2(90.0f * ui_s, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+		force_stop_bundle_.clear();
+		ImGui::CloseCurrentPopup();
+	}
+
+	ImGui::EndPopup();
+}
+
 void LauncherApp::DrawQuitConfirmModal()
 {
 	if (!BeginCenteredModal("Unsaved Changes", open_quit_modal_, 440.0f)) {
@@ -1827,8 +2273,134 @@ void LauncherApp::DrawLogModal()
 	ImGui::EndPopup();
 }
 
-int RunMacEmuLauncher(int argc, char **argv)
+void LauncherApp::DrawDropConfirmModal()
+{
+	if (!BeginCenteredModal("Insert Dropped Disk Image", open_drop_confirm_modal_, 480.0f)) {
+		drop_confirm_modal_active_ = false;
+		return;
+	}
+	VmEntry *target = FindActiveBrokerVm(drop_confirm_vm_bundle_);
+	if (!target) {
+		drop_confirm_modal_active_ = false;
+		ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+		return;
+	}
+	drop_confirm_modal_active_ = true;
+	const float ui_s = UiScale();
+
+	fs::path fp = Utf8ToPath(drop_confirm_path_);
+	std::string fname = PathToUtf8(fp.filename());
+	if (fname.empty()) {
+		fname = drop_confirm_path_;
+	}
+
+	ImGui::TextWrapped("Allow '%s' to mount '%s'?", drop_confirm_vm_name_.c_str(), fname.c_str());
+	ImGui::Spacing();
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextDisabled("%s", drop_confirm_path_.c_str());
+	ImGui::PopTextWrapPos();
+	ImGui::Spacing();
+	ImGui::Separator();
+	ImGui::Spacing();
+
+	if (DrawPrimaryButton("Mount", ImVec2(100.0f * ui_s, 0.0f))) {
+		SendDiskImageToVm(*target, drop_confirm_path_, /*no_follow=*/true);
+		drop_confirm_modal_active_ = false;
+		ImGui::CloseCurrentPopup();
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("Cancel", ImVec2(90.0f * ui_s, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+		drop_confirm_modal_active_ = false;
+		ImGui::CloseCurrentPopup();
+	}
+
+	ImGui::EndPopup();
+}
+
+#ifndef __APPLE__
+#ifndef PACKAGE_VERSION
+#define PACKAGE_VERSION "1.1"
+#endif
+
+void LauncherApp::DrawAboutModal()
+{
+	if (!BeginCenteredModal("About Chameleon", open_about_modal_, 360.0f)) {
+		return;
+	}
+	const float ui_s = UiScale();
+	// Keep AlwaysAutoResize from shrinking the modal across frames when only centered items are drawn.
+	ImGui::Dummy(ImVec2(360.0f * ui_s - ImGui::GetStyle().WindowPadding.x * 2.0f, 0.0f));
+	const float win_w = ImGui::GetWindowWidth();
+	auto draw_centered = [win_w](const char *text, bool disabled = false, float scale = 1.0f) {
+		if (scale != 1.0f) {
+			ImGui::SetWindowFontScale(scale);
+		}
+		const float text_w = ImGui::CalcTextSize(text).x;
+		ImGui::SetCursorPosX(std::max(ImGui::GetStyle().WindowPadding.x, (win_w - text_w) * 0.5f));
+		if (disabled) {
+			ImGui::TextDisabled("%s", text);
+		} else {
+			ImGui::TextUnformatted(text);
+		}
+		if (scale != 1.0f) {
+			ImGui::SetWindowFontScale(1.0f);
+		}
+	};
+
+	if (about_icon_tex_ == 0) {
+		about_icon_tex_ = backend_.CreateTextureRGBA(
+			CHAMELEON_ICON_WIDTH, CHAMELEON_ICON_HEIGHT, kChameleonIconRGBA);
+	}
+	if (about_icon_tex_ != 0) {
+		const float icon_sz = 64.0f * ui_s;
+		ImGui::SetCursorPosX((win_w - icon_sz) * 0.5f);
+		ImGui::Image(static_cast<ImTextureID>(about_icon_tex_), ImVec2(icon_sz, icon_sz));
+		ImGui::Spacing();
+	}
+
+	char ver_line[64];
+	std::snprintf(ver_line, sizeof(ver_line), "Version %s (built %s)", PACKAGE_VERSION, ChameleonBuildDateYmd());
+
+	draw_centered("Chameleon", false, 1.25f);
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * ui_s));
+	draw_centered(ver_line, true);
+	ImGui::PopStyleVar();
+
+	ImGui::Spacing();
+	draw_centered("by Alexei Svitkine");
+
+	ImGui::Spacing();
+	ImGui::Spacing();
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * ui_s));
+	draw_centered("Based on Basilisk II and SheepShaver");
+	draw_centered("by Christian Bauer, Mar\"c\" Hellwig, et al.");
+	ImGui::PopStyleVar();
+
+	ImGui::Spacing();
+	ImGui::Spacing();
+	draw_centered("https://github.com/asvitkine/macemu");
+
+	ImGui::Spacing();
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * ui_s));
+	draw_centered("Licensed under the GNU General Public License", true);
+	draw_centered("(GPL v2+)", true);
+	ImGui::PopStyleVar();
+
+	ImGui::Spacing();
+	ImGui::Spacing();
+	const float close_w = 88.0f * ui_s;
+	ImGui::SetCursorPosX((win_w - close_w) * 0.5f);
+	if (DrawPrimaryButton("Close", ImVec2(close_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+		ImGui::CloseCurrentPopup();
+	}
+
+	ImGui::EndPopup();
+}
+#endif // !__APPLE__
+
+int RunMacEmuLauncher(int argc, char **argv, const std::string &initial_error)
 {
 	LauncherApp app;
-	return app.Run(argc, argv);
+	return app.Run(argc, argv, initial_error);
 }

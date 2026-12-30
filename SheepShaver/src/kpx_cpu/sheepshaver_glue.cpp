@@ -103,6 +103,7 @@ extern uintptr SignalStackBase();
 // From rsrc_patches.cpp
 extern "C" void check_load_invoc(uint32 type, int16 id, uint32 h);
 extern "C" void named_check_load_invoc(uint32 type, uint32 name, uint32 h);
+#include "usb_uim.h"
 
 // PowerPC EmulOp to exit from emulation loop
 const uint32 POWERPC_EXEC_RETURN = POWERPC_EMUL_OP | 1;
@@ -575,14 +576,26 @@ void sheepshaver_cpu::execute_68k(uint32 entry, M68kRegisters *r)
 #endif
 
 	// Setup registers for 68k emulator
-	cr().set(CR_SO_field<2>::mask());			// Supervisor mode
+	// When the 68k DR emulator is active, keep cr1.eq set (without cr1.so)
+	// so Mac OS's DR cache coherency checks (BlockMove / _FlushCodeCache)
+	// continue invalidating stale DR translations after EmulOp callbacks.
+	uint32 init_cr = CR_SO_field<2>::mask();		// Supervisor mode
+	if (ReadMacInt32(KernelDataAddr + 0x1b00) != 0) {
+		init_cr |= CR_EQ_field<1>::mask();
+	}
+	cr().set(init_cr);
 	for (int i = 0; i < 8; i++)					// d[0]..d[7]
 	  gpr(8 + i) = r->d[i];
 	for (int i = 0; i < 7; i++)					// a[0]..a[6]
 	  gpr(16 + i) = r->a[i];
 	gpr(23) = 0;
 	gpr(24) = entry;
-	gpr(25) = ReadMacInt32(XLM_68K_R25);		// MSB of SR
+	// MSB of SR: set the 68k supervisor bit (0x20) to match CR2.SO above.
+	// If an EmulOp was entered from user-mode 68k code, XLM_68K_R25 has
+	// bit 0x20 clear; an interrupt during execute_68k() would then see
+	// CR2.SO set (no stack switch on entry) but save SR with S=0, causing
+	// RTE to swap stacks back to user mode and corrupt the stack.
+	gpr(25) = ReadMacInt32(XLM_68K_R25) | 0x20;
 	gpr(26) = 0;
 	gpr(28) = 0;								// VBR
 	gpr(29) = ReadMacInt32(KERNEL_DATA_BASE + 0x1074);		// Pointer to opcode table
@@ -801,8 +814,11 @@ sigsegv_return_t sigsegv_handler(sigsegv_info_t *sip)
 	sheepshaver_cpu * const cpu = ppc_cpu;
 	const uint32 pc = cpu->pc();
 	
-	// Fault in Mac ROM or RAM?
-	bool mac_fault = (pc >= ROMBase && pc < (ROMBase + ROM_AREA_SIZE)) || (pc >= RAMBase && pc < (RAMBase + RAMSize)) || (pc >= DR_CACHE_BASE && pc < (DR_CACHE_BASE + DR_CACHE_SIZE));
+	// Fault in Mac ROM, RAM, DR Emulator, or DR Cache?
+	bool mac_fault = (pc >= ROMBase && pc < (ROMBase + ROM_AREA_SIZE))
+		|| (pc >= RAMBase && pc < (RAMBase + RAMSize))
+		|| (pc >= DR_EMULATOR_BASE && pc < (DR_EMULATOR_BASE + DR_EMULATOR_SIZE))
+		|| (pc >= DR_CACHE_BASE && pc < (DR_CACHE_BASE + DR_CACHE_SIZE));
 	if (mac_fault) {
 
 		// "VM settings" during MacOS 8 installation
@@ -1080,6 +1096,13 @@ void sheepshaver_cpu::execute_native_op(uint32 selector)
 		break;
 	case NATIVE_VIDEO_DO_DRIVER_IO:
 		gpr(3) = (int32)(int16)VideoDoDriverIO(gpr(3), gpr(4), gpr(5), gpr(6), gpr(7));
+		break;
+	case NATIVE_USB_UIM:			// USB UIM stub: slot number in r11, UIM TOC in r2, arguments in r3-r10
+		gpr(3) = USBUIMCall(gpr(11), gpr(2), lr(), gpr(3), gpr(4), gpr(5), gpr(6), gpr(7), gpr(8), gpr(9), gpr(10));
+		gpr(4) = USBUIMResult2;
+		break;
+	case NATIVE_USB_IRQ:			// USB transfers finished on the host
+		USBInterrupt();
 		break;
 	case NATIVE_ETHER_AO_GET_HWADDR:
 		AO_get_ethernet_address(gpr(3));

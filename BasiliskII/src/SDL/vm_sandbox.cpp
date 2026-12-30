@@ -4,7 +4,6 @@
 #include "emu_mode.h"
 #include "vm_sandbox.h"
 
-#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -16,6 +15,7 @@
 #endif
 
 #include "sysdeps.h"
+#include "ascii_ctype.h"
 #include "prefs.h"
 #include "vm_process.h"
 #include "vm_sandbox_internal.h"
@@ -72,7 +72,7 @@ static void AddCueTrackFiles(const std::string &cue_path, std::vector<std::strin
 	}
 	std::string ext = cue_path.substr(cue_path.size() - 4);
 	for (char &c : ext) {
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		c = AsciiToLower(c);
 	}
 	if (ext != ".cue") {
 		return;
@@ -100,7 +100,7 @@ static void AddCueTrackFiles(const std::string &cue_path, std::vector<std::strin
 		}
 		std::string head = line.substr(pos, 4);
 		for (char &c : head) {
-			c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+			c = AsciiToUpper(c);
 		}
 		if (head != "FILE" || (line[pos + 4] != ' ' && line[pos + 4] != '\t')) {
 			continue;
@@ -165,27 +165,33 @@ void PopulateVmSandboxConfigFromPrefs(VmSandboxConfig &cfg,
 	add_resolved(prefs.get_string("xpram"), cfg.rw_paths);
 	add_resolved(prefs.get_string("extfs"), cfg.rw_paths, /*dir_hint=*/true);
 
-	for (const char *key : {"disk", "floppy"}) {
-		for (const auto &entry : prefs.get_strings(key)) {
+	auto add_images = [&](const char *key, bool is_cdrom, bool has_scsi_id = false) {
+		for (const auto &raw_entry : prefs.get_strings(key)) {
+			std::string entry = raw_entry;
+			if (has_scsi_id && entry.size() >= 2 && entry[0] >= '0' && entry[0] <= '6' && entry[1] == ':') {
+				entry.erase(0, 2);
+			}
 			if (entry.empty()) {
 				continue;
 			}
-			const bool read_only = (entry[0] == '*');
-			add_resolved(read_only ? entry.substr(1) : entry,
-			             read_only ? cfg.ro_paths : cfg.rw_paths);
+			const bool read_only = is_cdrom || (entry[0] == '*');
+			const std::string path = (entry[0] == '*') ? entry.substr(1) : entry;
+			std::string resolved = ResolvePrefPath(path, base);
+			if (resolved.empty()) {
+				continue;
+			}
+			(read_only ? cfg.ro_paths : cfg.rw_paths).push_back(resolved);
+			if (is_cdrom) {
+				AddCueTrackFiles(resolved, cfg.ro_paths);
+			}
 		}
-	}
+	};
 
-	for (const auto &entry : prefs.get_strings("cdrom")) {
-		if (entry.empty()) {
-			continue;
-		}
-		std::string resolved = ResolvePrefPath(entry[0] == '*' ? entry.substr(1) : entry, base);
-		if (!resolved.empty()) {
-			cfg.ro_paths.push_back(resolved);
-			AddCueTrackFiles(resolved, cfg.ro_paths);
-		}
-	}
+	add_images("disk", /*is_cdrom=*/false);
+	add_images("floppy", /*is_cdrom=*/false);
+	add_images("cdrom", /*is_cdrom=*/true);
+	add_images("scsidisk", /*is_cdrom=*/false, /*has_scsi_id=*/true);
+	add_images("scsicdrom", /*is_cdrom=*/true, /*has_scsi_id=*/true);
 
 	for (const char *pkey : {"portfile0", "portfile1", "seriala", "serialb"}) {
 		std::string raw = prefs.get_string(pkey);
@@ -338,20 +344,33 @@ std::string GetRunnerSiblingDir(const std::string &runner_exe, const std::string
 
 void BuildPosixEnvWithSandbox(bool set_sandboxed,
                               std::vector<std::string> &storage,
-                              std::vector<char *> &envp)
+                              std::vector<char *> &envp,
+                              const std::string &print_spool_dir,
+                              int insert_disk_fd)
 {
 	storage.clear();
 	envp.clear();
-	const std::string prefix = std::string(kSandboxEnvVar) + "=";
+	const std::string sb_prefix = std::string(kSandboxEnvVar) + "=";
+	const std::string spool_prefix = std::string(kPrintSpoolEnvVar) + "=";
+	const std::string insert_prefix = std::string(kInsertDiskEnvVar) + "=";
 	if (environ) {
 		for (char **ep = environ; *ep != nullptr; ++ep) {
-			if (std::strncmp(*ep, prefix.c_str(), prefix.size()) != 0) {
+			if (std::strncmp(*ep, sb_prefix.c_str(), sb_prefix.size()) != 0 &&
+			    std::strncmp(*ep, spool_prefix.c_str(), spool_prefix.size()) != 0 &&
+			    std::strncmp(*ep, insert_prefix.c_str(), insert_prefix.size()) != 0) {
 				storage.emplace_back(*ep);
 			}
 		}
 	}
+	if (!print_spool_dir.empty()) {
+		storage.emplace_back(spool_prefix + print_spool_dir);
+	}
+	if (insert_disk_fd >= 0) {
+		storage.emplace_back(insert_prefix + std::to_string(insert_disk_fd));
+	}
+	// Keep MACEMU_SANDBOXED=1 last so ExecInChild() can strip it if post-fork sandboxing fails.
 	if (set_sandboxed) {
-		storage.emplace_back(prefix + "1");
+		storage.emplace_back(sb_prefix + "1");
 	}
 	envp.reserve(storage.size() + 1);
 	for (auto &s : storage) {
@@ -437,6 +456,7 @@ struct PosixSandboxSpawnSession::Impl {
 	std::vector<char *> argv;
 #if defined(__APPLE__) || defined(__linux__)
 	bool mark_sandboxed_env = false;
+	int insert_disk_fd = -1;
 	std::string resolved_exec_path;
 	std::vector<std::string> env_storage;
 	std::vector<char *> envp;
@@ -477,11 +497,18 @@ void PosixSandboxSpawnSession::Prepare(const std::vector<std::string> &args,
 
 	impl_->argv = BuildPosixArgv(impl_->exec_args);
 #if defined(__APPLE__) || defined(__linux__)
+	const std::string spool_dir = (sandbox != nullptr) ? sandbox->print_spool_dir : std::string();
+	const int insert_fd = (sandbox != nullptr) ? sandbox->insert_disk_fd : -1;
+	impl_->insert_disk_fd = insert_fd;
 	const bool parent_had_sandbox_env = (std::getenv(vm_sandbox_internal::kSandboxEnvVar) != nullptr);
-	if (impl_->mark_sandboxed_env || parent_had_sandbox_env) {
+	const bool parent_had_spool_env = (std::getenv(vm_sandbox_internal::kPrintSpoolEnvVar) != nullptr);
+	const bool parent_had_insert_env = (std::getenv(vm_sandbox_internal::kInsertDiskEnvVar) != nullptr);
+	if (impl_->mark_sandboxed_env || parent_had_sandbox_env ||
+	    !spool_dir.empty() || parent_had_spool_env ||
+	    insert_fd >= 0 || parent_had_insert_env) {
 		impl_->resolved_exec_path = vm_sandbox_internal::ResolveExecutableOnPath(impl_->exec_args[0]);
 		vm_sandbox_internal::BuildPosixEnvWithSandbox(
-			impl_->mark_sandboxed_env, impl_->env_storage, impl_->envp);
+			impl_->mark_sandboxed_env, impl_->env_storage, impl_->envp, spool_dir, insert_fd);
 	}
 #endif
 }
@@ -501,6 +528,13 @@ void PosixSandboxSpawnSession::Prepare(const std::vector<std::string> &args,
 	if (!sandbox_applied && impl_->mark_sandboxed_env && impl_->envp.size() >= 2) {
 		// Strip trailing MACEMU_SANDBOXED=1 entry if post-fork sandboxing failed (async-signal-safe)
 		impl_->envp[impl_->envp.size() - 2] = nullptr;
+	}
+	if (impl_->insert_disk_fd >= 0) {
+		// Clear FD_CLOEXEC only in the child after fork() so other threads never inherit it.
+		int fdflags = fcntl(impl_->insert_disk_fd, F_GETFD, 0);
+		if (fdflags >= 0) {
+			fcntl(impl_->insert_disk_fd, F_SETFD, fdflags & ~FD_CLOEXEC);
+		}
 	}
 	if (!impl_->resolved_exec_path.empty() && !impl_->envp.empty()) {
 		execve(impl_->resolved_exec_path.c_str(), impl_->argv.data(), impl_->envp.data());

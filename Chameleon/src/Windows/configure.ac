@@ -1,7 +1,7 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl Chameleon: Unified Basilisk II (68k) + SheepShaver (PowerPC) Emulator (Windows/MinGW)
 
-AC_INIT([Chameleon], [1.0])
+AC_INIT([Chameleon], [1.1])
 AC_CONFIG_SRCDIR([../main_chameleon.cpp])
 AC_CONFIG_AUX_DIR([../../../BasiliskII/src/Unix])
 AC_CONFIG_HEADERS([config.h])
@@ -30,8 +30,8 @@ if test -z "$PERL"; then
   AC_MSG_ERROR([perl is required to build Chameleon.])
 fi
 
-dnl C++17 + NOMINMAX required for Dear ImGui launcher and std::filesystem
-CXXFLAGS="$CXXFLAGS -std=gnu++17 -DNOMINMAX"
+dnl C++17 required for Dear ImGui launcher and std::filesystem
+CXXFLAGS="$CXXFLAGS -std=gnu++17"
 
 dnl Standard headers & types
 AC_SYS_LARGEFILE

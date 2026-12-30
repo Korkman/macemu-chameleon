@@ -11,9 +11,44 @@
 
 #include "emu_mode.h"
 #include "emu_runtime.h"
+#include "imgui_backend.h"
 #include "imgui_prefs_ui.h"
 #include "launcher_app.h"
 #include "vm_bundle.h"
+
+#ifndef PACKAGE_VERSION
+#define PACKAGE_VERSION "1.1"
+#endif
+
+const char *ChameleonBuildDateYmd()
+{
+	static char buf[16] = {};
+	if (buf[0] == '\0') {
+		static const char *kMonths[12] = {
+			"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+			"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+		};
+		const char *d = __DATE__; // "Mmm dd yyyy"
+		int month = 1;
+		for (int i = 0; i < 12; ++i) {
+			if (std::strncmp(d, kMonths[i], 3) == 0) {
+				month = i + 1;
+				break;
+			}
+		}
+		int day = (d[4] == ' ' ? 0 : (d[4] - '0') * 10) + (d[5] - '0');
+		std::snprintf(buf, sizeof(buf), "%.4s%02d%02d", d + 7, month, day);
+	}
+	return buf;
+}
+
+static void PrintChameleonBanner()
+{
+	printf(
+		"Chameleon V%s (built %s) by Alexei Svitkine\n"
+		"Based on Basilisk II and SheepShaver by Christian Bauer, Mar\"c\" Hellwig, et al.\n",
+		PACKAGE_VERSION, ChameleonBuildDateYmd());
+}
 
 static void PrintChameleonUsage(const char *prg)
 {
@@ -31,6 +66,16 @@ static void PrintChameleonUsage(const char *prg)
 
 int main(int argc, char **argv)
 {
+	// Ensure VM child output reaches the launcher's log pipe immediately even if
+	// the process is force-stopped (pipes default to full block buffering, and
+	// Windows MSVCRT treats _IOLBF as _IOFBF).
+#ifdef _WIN32
+	std::setvbuf(stdout, NULL, _IONBF, 0);
+#else
+	std::setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
+	PrintChameleonBanner();
+
 	bool want_launcher = false;
 	std::string vmdir;
 	std::vector<char *> forwarded_argv;
@@ -65,14 +110,37 @@ int main(int argc, char **argv)
 			forwarded_argv.push_back(argv[++i]);
 			continue;
 		}
-		if (vmdir.empty() && arg[0] != '-' && IsVmBundleDir(arg)) {
-			vmdir = arg;
+		if (vmdir.empty() && arg[0] != '-') {
+			const bool is_positional = (forwarded_argv.size() == 1 || forwarded_argv.back()[0] != '-');
+			if (IsVmBundleDir(arg) ||
+			    (is_positional && !GetBundleAccessDeniedMessage(arg).empty())) {
+				vmdir = arg;
+			}
 		}
 		forwarded_argv.push_back(argv[i]);
 	}
 
-	if (want_launcher || forwarded_argv.size() == 1) {
-		return RunMacEmuLauncher(argc, argv);
+	std::vector<std::string> startup_opened;
+	static char vmdir_flag[] = "--vmdir";
+	if (!want_launcher && forwarded_argv.size() == 1) {
+		startup_opened = ImGuiBackend::ProbeStartupOpenedPaths();
+		if (startup_opened.size() == 1 && IsVmBundleDir(startup_opened[0].c_str())) {
+			vmdir = startup_opened[0];
+			forwarded_argv.push_back(vmdir_flag);
+			forwarded_argv.push_back(vmdir.data());
+		} else if (!startup_opened.empty()) {
+			want_launcher = true;
+			for (auto &path : startup_opened) {
+				forwarded_argv.push_back(path.data());
+			}
+		}
+	}
+
+	forwarded_argv.push_back(NULL);
+	int fwd_argc = static_cast<int>(forwarded_argv.size()) - 1;
+
+	if (want_launcher || fwd_argc == 1) {
+		return RunMacEmuLauncher(fwd_argc, forwarded_argv.data());
 	}
 
 	if (vmdir.empty()) {
@@ -81,16 +149,26 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	std::string denied = GetBundleAccessDeniedMessage(vmdir);
+	if (!denied.empty()) {
+		if (!startup_opened.empty()) {
+			return RunMacEmuLauncher(fwd_argc, forwarded_argv.data());
+		}
+		fprintf(stderr, "ERROR: %s\n", denied.c_str());
+		return 1;
+	}
+
 	PrefsDocument prefs;
 	prefs.LoadFromFile(ResolvePathInBundle(vmdir.c_str(), "prefs"));
 	VmArch detected = DetectVmArch(vmdir, prefs.GetString("arch"), prefs.GetString("rom"));
 	if (detected == VmArch::Unknown) {
+		if (!startup_opened.empty()) {
+			return RunMacEmuLauncher(fwd_argc, forwarded_argv.data(),
+			                         "Cannot determine architecture for VM bundle '" + vmdir + "'.");
+		}
 		fprintf(stderr, "ERROR: cannot determine architecture for VM bundle '%s'.\n", vmdir.c_str());
 		return 1;
 	}
-
-	forwarded_argv.push_back(NULL);
-	int fwd_argc = static_cast<int>(forwarded_argv.size()) - 1;
 
 	g_emu_arch = (detected == VmArch::PPC) ? EmuArch::PPC : EmuArch::M68k;
 	if (g_emu_arch == EmuArch::PPC) {

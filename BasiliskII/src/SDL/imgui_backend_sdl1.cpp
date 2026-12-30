@@ -1,6 +1,8 @@
 // imgui_backend_sdl1.cpp - SDL 1.2 + OpenGL 1.1/2.0 backend for Dear ImGui UI
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "sysdeps.h"
+
 #include "imgui_backend.h"
 #define MACEMU_UI_LOAD_EMBEDDED_FONT
 #include "imgui_style.h"
@@ -18,9 +20,6 @@
 #if defined(__APPLE__)
 #  include <OpenGL/gl.h>
 #elif defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
 #  include <windows.h>
 #  include <GL/gl.h>
 #else
@@ -32,6 +31,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -675,6 +675,30 @@ std::vector<std::string> ImGuiBackend::TakeDroppedPaths()
 	return {};
 }
 
+#if defined(__APPLE__) && defined(CHAMELEON_UNIFIED)
+extern "C" char *SDLMainPopOpenedFile(void);
+#endif
+
+std::vector<std::string> ImGuiBackend::TakeOpenedPaths()
+{
+#if defined(__APPLE__) && defined(CHAMELEON_UNIFIED)
+	std::vector<std::string> paths;
+	while (char *p = SDLMainPopOpenedFile()) {
+		paths.emplace_back(p);
+		std::free(p);
+	}
+	return paths;
+#else
+	return {};
+#endif
+}
+
+std::vector<std::string> ImGuiBackend::ProbeStartupOpenedPaths()
+{
+	// On macOS SDL 1.2, SDLMain.m already appends launch-time openFile: paths to argv.
+	return {};
+}
+
 void *ImGuiBackend::GetNativeWindowHandle() const
 {
 	return impl_ ? impl_->surface : nullptr;
@@ -685,6 +709,17 @@ void ImGuiBackend::SetWindowTitle(const char *title)
 	if (title) {
 		SDL_WM_SetCaption(title, title);
 	}
+}
+
+#ifdef __APPLE__
+extern void activate_app_osx(void);
+#endif
+
+void ImGuiBackend::RaiseWindow()
+{
+#ifdef __APPLE__
+	activate_app_osx();
+#endif
 }
 
 void ImGuiBackend::ApplyTheme(ImGuiTheme theme)
@@ -700,4 +735,33 @@ void ImGuiBackend::ApplyTheme(ImGuiTheme theme)
 bool ImGuiBackend::IsSystemDarkTheme() const
 {
 	return true;
+}
+
+uintptr_t ImGuiBackend::CreateTextureRGBA(int width, int height, const unsigned char *rgba)
+{
+	if (!impl_ || !impl_->surface || !rgba || width <= 0 || height <= 0) {
+		return 0;
+	}
+	GLuint tex = 0;
+	glGenTextures(1, &tex);
+	if (tex == 0) {
+		return 0;
+	}
+	GLint prev_tex = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+	return static_cast<uintptr_t>(tex);
+}
+
+void ImGuiBackend::DestroyTexture(uintptr_t tex_id)
+{
+	if (tex_id != 0 && impl_ && impl_->surface) {
+		GLuint tex = static_cast<GLuint>(tex_id);
+		glDeleteTextures(1, &tex);
+	}
 }

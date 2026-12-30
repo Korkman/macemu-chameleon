@@ -246,6 +246,11 @@ void SavePrefs(void)
 	}
 }
 
+bool SavePrefsItem(const char *name)
+{
+	return UpdatePrefsFileItem(prefs_name.c_str(), name);
+}
+
 
 #else	// __linux__
 
@@ -313,6 +318,11 @@ void SavePrefs(void)
 	}
 }
 
+bool SavePrefsItem(const char *name)
+{
+	return UpdatePrefsFileItem(prefs_path.c_str(), name);
+}
+
 
 #endif	// __linux__
 
@@ -325,7 +335,6 @@ void SavePrefs(void)
 void AddPlatformPrefsDefaults(void)
 {
 	PrefsAddBool("keycodes", false);
-	PrefsReplaceString("extfs", "/");
 	PrefsReplaceInt32("mousewheelmode", 1);
 	PrefsReplaceInt32("mousewheellines", 3);
 #ifdef __linux__

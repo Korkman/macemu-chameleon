@@ -15,6 +15,8 @@ DESTDIR =
 
 SDL_CFLAGS = @SDL_CFLAGS@
 SDL_LIBS = @SDL_LIBS@
+LIBUSB_CFLAGS = @LIBUSB_CFLAGS@
+LIBUSB_LIBS = @LIBUSB_LIBS@
 
 SLIRP_CFLAGS = @SLIRP_CFLAGS@
 SLIRP_SRCS = \
@@ -31,8 +33,8 @@ WINDRES = @WINDRES@
 CC = @CC@
 CXX = @CXX@
 CFLAGS = @CFLAGS@ $(SDL_CFLAGS)
-CXXFLAGS = @CXXFLAGS@ $(SDL_CFLAGS)
-CPPFLAGS = @CPPFLAGS@ -I../include -I. -I../slirp -I../SDL -I../third_party/imgui -I../third_party/imgui/backends -I../third_party/imgui/misc/cpp
+CXXFLAGS = @CXXFLAGS@ -DNOMINMAX $(SDL_CFLAGS) $(LIBUSB_CFLAGS)
+CPPFLAGS = @CPPFLAGS@ -DWIN32_LEAN_AND_MEAN -I../include -I. -I../slirp -I../SDL -I../third_party/imgui -I../third_party/imgui/backends -I../third_party/imgui/misc/cpp
 PREFS_EDITOR_SRCS = @PREFS_EDITOR_SRCS@
 GFXACCEL_SRCS = @GFXACCEL_SRCS@
 DEFS = @DEFS@
@@ -57,18 +59,18 @@ ROUTERSRCS =  router/arp.cpp router/dump.cpp router/dynsockets.cpp router/ftp.cp
 	router/icmp.cpp router/mib/interfaces.cpp router/iphelp.cpp router/ipsocket.cpp \
 	router/mib/mibaccess.cpp router/router.cpp router/tcp.cpp router/udp.cpp
 
-SRCS = ../main.cpp main_windows.cpp ../prefs.cpp ../prefs_items.cpp ../vm_bundle.cpp prefs_windows.cpp \
+SRCS = ../main.cpp main_windows.cpp ../prefs.cpp ../prefs_items.cpp ../vm_bundle.cpp prefs_windows.cpp ../usb_uim.cpp ../usb_libusb.cpp \
 	sys_windows.cpp cdenable/cache.cpp cdenable/eject_nt.cpp cdenable/ntcd.cpp \
-    ../rom_patches.cpp ../rsrc_patches.cpp ../emul_op.cpp ../name_registry.cpp \
+    ../rom_patches.cpp ../rsrc_patches.cpp ../emul_op.cpp ../name_registry.cpp ../nanokernel2.cpp \
     ../macos_util.cpp ../timer.cpp timer_windows.cpp ../xpram.cpp xpram_windows.cpp \
-    ../adb.cpp ../sony.cpp ../disk.cpp ../cdrom.cpp ../scsi.cpp ../dummy/scsi_dummy.cpp \
+    ../adb.cpp ../imagewriter.cpp ../sony.cpp ../disk.cpp ../disk_sparsebundle.cpp ../cdrom.cpp ../scsi.cpp ../scsi_sim.cpp ../scsi_target.cpp ../dummy/scsi_dummy.cpp \
     ../gfxaccel.cpp ../video.cpp \
-    ../SDL/video_sdl.cpp ../SDL/video_sdl2.cpp ../SDL/video_sdl3.cpp video_blit.cpp \
+    ../SDL/video_sdl.cpp ../SDL/video_sdl2.cpp ../SDL/video_sdl3.cpp ../SDL/sdl_hot_insert.cpp video_blit.cpp \
     ../audio.cpp ../SDL/audio_sdl.cpp ../SDL/audio_sdl3.cpp ../ether.cpp ether_windows.cpp \
     ../thunks.cpp ../serial.cpp serial_windows.cpp ../extfs.cpp extfs_windows.cpp \
     ../user_strings.cpp user_strings_windows.cpp \
     $(PREFS_EDITOR_SRCS) clip_windows.cpp util_windows.cpp \
-    vm_alloc.cpp sigsegv.cpp posix_emu.cpp SheepShaver.rc \
+    vm_alloc.cpp sigsegv.cpp posix_emu.cpp ../third_party/tinyxml2/tinyxml2.cpp SheepShaver.rc \
 	$(GFXACCEL_SRCS) $(CPUSRCS) $(ROUTERSRCS) $(EXTRASRCS) $(SLIRP_OBJS)
 
 APP = SheepShaver.exe
@@ -100,7 +102,7 @@ VPATH :=
 VPATH += $(addprefix :, $(subst  ,:, $(filter-out $($(subst, :, ,$(VPATH))), $(SRC_PATHS))))
 
 $(APP): $(XPLATSRCS) $(OBJ_DIR) $(OBJS)
-	$(CXX) -o $(APP) $(LDFLAGS) $(OBJS) $(LIBS) $(SDL_LIBS)
+	$(CXX) -o $(APP) $(LDFLAGS) $(OBJS) $(LIBS) $(SDL_LIBS) $(LIBUSB_LIBS)
 
 mostlyclean:
 	rm -f $(APP) $(OBJ_DIR)/* core* *.core *~ *.bak

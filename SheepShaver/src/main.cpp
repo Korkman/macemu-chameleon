@@ -34,6 +34,8 @@
 #include "disk.h"
 #include "cdrom.h"
 #include "scsi.h"
+#include "scsi_sim.h"
+#include "usb_uim.h"
 #include "video.h"
 #include "audio.h"
 #include "ether.h"
@@ -47,6 +49,7 @@
 #include "vm_alloc.h"
 #include "sigsegv.h"
 #include "thunks.h"
+#include "nanokernel2.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -116,6 +119,9 @@ bool InitAll(const char *vmdir)
 	XPRAM[0x137a] = i16 >> 8;
 	XPRAM[0x137b] = i16 & 0xff;
 
+	// Init emulated SCSI bus and apply "bootscsi" startup record to XPRAM
+	ScsiSimInit();
+
 	// Create BootGlobs at top of Mac memory
 	memset(RAMBaseHost + RAMSize - 4096, 0, 4096);
 	BootGlobsAddr = RAMBase + RAMSize - 0x1c;
@@ -164,6 +170,9 @@ bool InitAll(const char *vmdir)
 		ErrorAlert(GetString(STR_UNSUPPORTED_ROM_TYPE_ERR));
 		return false;
 	}
+
+	// NanoKernel 2 services for Mac OS 9.1 and later
+	NK2Init();
 
 	// Initialize Kernel Data
 	Mac_memset(KERNEL_DATA_BASE, 0, sizeof(KernelData));
@@ -254,6 +263,11 @@ bool InitAll(const char *vmdir)
 	WriteMacInt32(XLM_ETHER_WPUT, NativeFunction(NATIVE_ETHER_WPUT));
 	WriteMacInt32(XLM_ETHER_RSRV, NativeFunction(NATIVE_ETHER_RSRV));
 	WriteMacInt32(XLM_VIDEO_DOIO, NativeFunction(NATIVE_VIDEO_DO_DRIVER_IO));
+#if EMULATED_PPC
+	WriteMacInt32(XLM_USB_UIM, NativeFunction(NATIVE_USB_UIM));	// USB UIM dispatcher
+#else
+	WriteMacInt32(XLM_USB_UIM, 0);	// needs r11, only available with the PPC emulator
+#endif
 	D(bug("Low Memory initialized\n"));
 
 #if ENABLE_MON
@@ -317,6 +331,8 @@ void ExitAll(void)
 	ExtFSExit();
 
 	// Exit drivers
+	USBExit();
+	ScsiSimExit();
 	SCSIExit();
 	CDROMExit();
 	DiskExit();
@@ -345,6 +361,52 @@ void PatchAfterStartup(void)
 		extfs_installed = true;
 		InstallExtFS();
 	}
+}
+
+
+/*
+ *  Map/unmap 68k DR emulator and cache areas (if jit68k is enabled)
+ */
+
+bool dr_memory_mapped = false;
+
+void InitDRMemory(void)
+{
+	if (!PrefsFindBool("jit68k")) {
+		return;
+	}
+	if (vm_acquire_fixed(Mac2HostAddr(DR_EMULATOR_BASE), DR_EMULATOR_SIZE, VM_MAP_DEFAULT | VM_MAP_NOREPLACE) != 0) {
+		fprintf(stderr, "WARNING: Cannot map 68k DR emulator memory, disabling jit68k\n");
+		return;
+	}
+	if (vm_acquire_fixed(Mac2HostAddr(DR_CACHE_BASE), DR_CACHE_SIZE, VM_MAP_DEFAULT | VM_MAP_NOREPLACE) != 0) {
+		vm_release(Mac2HostAddr(DR_EMULATOR_BASE), DR_EMULATOR_SIZE);
+		fprintf(stderr, "WARNING: Cannot map 68k DR cache memory, disabling jit68k\n");
+		return;
+	}
+#if !EMULATED_PPC
+	const int rwx = VM_PAGE_READ | VM_PAGE_WRITE | VM_PAGE_EXECUTE;
+	if (vm_protect(Mac2HostAddr(DR_EMULATOR_BASE), DR_EMULATOR_SIZE, rwx) != 0 ||
+	    vm_protect(Mac2HostAddr(DR_CACHE_BASE), DR_CACHE_SIZE, rwx) != 0) {
+		vm_release(Mac2HostAddr(DR_CACHE_BASE), DR_CACHE_SIZE);
+		vm_release(Mac2HostAddr(DR_EMULATOR_BASE), DR_EMULATOR_SIZE);
+		fprintf(stderr, "WARNING: Cannot set 68k DR memory executable, disabling jit68k\n");
+		return;
+	}
+#endif
+	dr_memory_mapped = true;
+	D(bug("DR Emulator at %p (%08x)\n", Mac2HostAddr(DR_EMULATOR_BASE), (uint32)DR_EMULATOR_BASE));
+	D(bug("DR Cache at %p (%08x)\n", Mac2HostAddr(DR_CACHE_BASE), (uint32)DR_CACHE_BASE));
+}
+
+void ExitDRMemory(void)
+{
+	if (!dr_memory_mapped) {
+		return;
+	}
+	vm_release(Mac2HostAddr(DR_CACHE_BASE), DR_CACHE_SIZE);
+	vm_release(Mac2HostAddr(DR_EMULATOR_BASE), DR_EMULATOR_SIZE);
+	dr_memory_mapped = false;
 }
 
 SS_NS_END

@@ -1,7 +1,7 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl Chameleon: Unified Basilisk II (68k) + SheepShaver (PowerPC) Emulator
 
-AC_INIT([Chameleon], [1.0])
+AC_INIT([Chameleon], [1.1])
 AC_CONFIG_SRCDIR([../main_chameleon.cpp])
 AC_CONFIG_AUX_DIR([../../../BasiliskII/src/Unix])
 AC_CONFIG_HEADERS([config.h])
@@ -206,7 +206,6 @@ elif test "$WANT_SDL_VERSION_MAJOR" = "1"; then
       *)        LIBS="$LIBS -F$SDL_FRAMEWORK -framework SDL -Wl,-rpath,$SDL_FRAMEWORK" ;;
     esac
     AC_DEFINE(HAVE_FRAMEWORK_SDL, 1, [Define if SDL framework is available.])
-    SDL1_EXTRA_SRCS="SDLMain.m"
   else
     PKG_CHECK_MODULES([sdl], [sdl >= 1.2], [
       CFLAGS="$CFLAGS $sdl_CFLAGS"
@@ -224,6 +223,8 @@ elif test "$WANT_SDL_VERSION_MAJOR" = "1"; then
     ])
   fi
   if test "$OS_TYPE" = "darwin"; then
+    LIBS=`echo "$LIBS" | sed 's/-lSDLmain//g'`
+    SDL1_EXTRA_SRCS="SDLMain.m"
     LIBS="$LIBS -framework OpenGL"
   elif test "$OS_TYPE" = "windows"; then
     LIBS="$LIBS -lopengl32"
@@ -273,6 +274,8 @@ dnl OpenGL + gfxaccel (SDL2 PPC mode)
 USE_GFXACCEL=no
 if test "$WANT_SDL_VERSION_MAJOR" = "2" -a "$WANT_GFXACCEL" != "no"; then
   if test "$OS_TYPE" = "darwin"; then
+    LIBS=`echo "$LIBS" | sed 's/-lSDLmain//g'`
+    SDL1_EXTRA_SRCS="SDLMain.m"
     LIBS="$LIBS -framework OpenGL"
     USE_GFXACCEL=yes
   elif test "$OS_TYPE" = "windows"; then
@@ -294,6 +297,7 @@ fi
 
 dnl OS Sandboxing
 SANDBOX_SRCS=""
+DISK_BROKER_SRC="launcher_disk_broker_noop.cpp"
 if test "$WANT_SANDBOX" = "yes" -a "$OS_TYPE" = "linux"; then
   AC_CHECK_HEADER([linux/landlock.h], [], [
     AC_MSG_WARN([linux/landlock.h not found (requires Linux 5.13+ headers); disabling OS sandboxing.])
@@ -304,8 +308,10 @@ if test "$WANT_SANDBOX" = "yes"; then
   AC_DEFINE(ENABLE_SANDBOX, 1, [Define if OS sandboxing is enabled for emulator processes.])
   if test "$OS_TYPE" = "darwin"; then
     SANDBOX_SRCS="vm_sandbox.cpp vm_sandbox_macos.cpp"
+    DISK_BROKER_SRC="launcher_disk_broker.cpp"
   elif test "$OS_TYPE" = "linux"; then
     SANDBOX_SRCS="vm_sandbox.cpp vm_sandbox_linux.cpp"
+    DISK_BROKER_SRC="launcher_disk_broker.cpp"
   else
     SANDBOX_SRCS="vm_sandbox.cpp"
   fi
@@ -376,6 +382,7 @@ AC_SUBST(BINCUE_SRCS)
 AC_SUBST(GFXACCEL_SRCS)
 AC_SUBST(IMGUI_SDL_SRCS)
 AC_SUBST(SANDBOX_SRCS)
+AC_SUBST(DISK_BROKER_SRC)
 AC_SUBST(PLAT_COMMON_SRCS)
 
 dnl Perl is required for gen_icon_data.pl (and genexec.pl when emulated PPC is enabled)

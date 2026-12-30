@@ -711,25 +711,36 @@ static bool init_sdl()
 	const int SDL_EVENT_TIMEOUT = 100;
 	for (int i = 0; i < SDL_EVENT_TIMEOUT; i++) {
 		SDL_Event event;
-		SDL_PollEvent(&event);
+		if (SDL_PollEvent(&event)) {
 #if SDL_VERSION_ATLEAST(3, 0, 0)
-		if (event.type == SDL_EVENT_DROP_FILE) {
-			sdl_vmdir = event.drop.data;
-			break;
-		}
+			if (event.type == SDL_EVENT_QUIT) {
+				return false;
+			}
+			if (event.type == SDL_EVENT_DROP_FILE) {
+				sdl_vmdir = event.drop.data;
+				break;
+			}
 #else
-		if (event.type == SDL_DROPFILE) {
-			sdl_vmdir = event.drop.file;
-			break;
-		}
+			if (event.type == SDL_QUIT) {
+				return false;
+			}
+			if (event.type == SDL_DROPFILE) {
+				sdl_vmdir = event.drop.file;
+				break;
+			}
 #endif
+		}
 		SDL_Delay(1);
 	}
 #endif
 
-	// Don't let SDL catch SIGINT and SIGTERM signals
+	// Don't let SDL catch SIGINT (allow Ctrl+C to exit immediately).
 	signal(SIGINT, SIG_DFL);
+#if !EMULATED_PPC || !SDL_VERSION_ATLEAST(2, 0, 0)
+	// On native PPC (!EMULATED_PPC), emul_thread runs on Mac OS stacks without
+	// SA_ONSTACK, and SDL 1.2's SDL_HandleSIG is not async-signal-safe.
 	signal(SIGTERM, SIG_DFL);
+#endif
 	return true;
 }
 #endif
@@ -746,9 +757,11 @@ int RunEmulator(int argc, char **argv)
 	RAMBase = 0;
 	tzset();
 
+#ifndef CHAMELEON_UNIFIED
 	// Print some info
 	printf(GetString(STR_ABOUT_TEXT1), VERSION_MAJOR, VERSION_MINOR);
 	printf(" %s\n", GetString(STR_ABOUT_TEXT2));
+#endif
 
 #if !EMULATED_PPC
 #ifdef SYSTEM_CLOBBERS_R2
@@ -937,6 +950,9 @@ int RunEmulator(int argc, char **argv)
 	KernelDataAddr = KERNEL_DATA_BASE;
 	D(bug("Kernel Data at %p (%08x)\n", kernel_data, KERNEL_DATA_BASE));
 	D(bug("Emulator Data at %p (%08x)\n", emulator_data, KERNEL_DATA_BASE + offsetof(KernelData, ed)));
+
+	// Create areas for 68k DR emulator and cache (if enabled)
+	InitDRMemory();
 	
 	// Create area for Mac RAM
 	RAMSize = PrefsFindInt32("ramsize");
@@ -1195,6 +1211,9 @@ static void Quit(void)
 	// Delete Low Memory area
 	if (lm_area_mapped)
 		vm_mac_release(0, 0x3000);
+
+	// Delete 68k DR emulator and cache areas
+	ExitDRMemory();
 
 	// Close /dev/zero
 	if (zero_fd > 0)
@@ -1572,8 +1591,8 @@ static inline bool is_mac_code_pc(uint32 pc)
 {
 	return (pc >= ROMBase && pc < (ROMBase + ROM_AREA_SIZE))
 		|| (pc >= RAMBase && pc < (RAMBase + RAMSize))
-		|| (pc >= DR_EMULATOR_BASE && pc < (DR_EMULATOR_BASE + DR_EMULATOR_SIZE))
-		|| (pc >= DR_CACHE_BASE && pc < (DR_CACHE_BASE + DR_CACHE_SIZE));
+		|| (dr_memory_mapped && ((pc >= DR_EMULATOR_BASE && pc < (DR_EMULATOR_BASE + DR_EMULATOR_SIZE))
+			|| (pc >= DR_CACHE_BASE && pc < (DR_CACHE_BASE + DR_CACHE_SIZE))));
 }
 
 void CheckDeferredInterrupt(void)
@@ -1718,8 +1737,8 @@ static void sigsegv_handler(int sig, siginfo_t *sip, void *scp)
 		return;
 #endif
 
-	// Fault in Mac ROM or RAM or DR Cache?
-	bool mac_fault = (r->pc() >= ROMBase) && (r->pc() < (ROMBase + ROM_AREA_SIZE)) || (r->pc() >= RAMBase) && (r->pc() < (RAMBase + RAMSize)) || (r->pc() >= DR_CACHE_BASE && r->pc() < (DR_CACHE_BASE + DR_CACHE_SIZE));
+	// Fault in Mac ROM, RAM, DR Emulator, or DR Cache?
+	bool mac_fault = is_mac_code_pc(r->pc());
 	if (mac_fault) {
 
 		// "VM settings" during MacOS 8 installation
@@ -1966,8 +1985,8 @@ static void sigill_handler(int sig, siginfo_t *sip, void *scp)
 	set_r13(R13);
 #endif
 
-	// Fault in Mac ROM or RAM?
-	bool mac_fault = (r->pc() >= ROMBase) && (r->pc() < (ROMBase + ROM_AREA_SIZE)) || (r->pc() >= RAMBase) && (r->pc() < (RAMBase + RAMSize));
+	// Fault in Mac ROM, RAM, DR Emulator, or DR Cache?
+	bool mac_fault = is_mac_code_pc(r->pc());
 	if (mac_fault) {
 
 		// Get opcode and divide into fields

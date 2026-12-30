@@ -16,9 +16,6 @@ dnl Some systems do not put corefiles in the currect directory, avoid saving
 dnl cores for the configure tests since some are intended to dump core.
 ulimit -c 0
 
-dnl Mac OS X GUI.
-AC_ARG_ENABLE(macosx-gui,    [  --enable-macosx-gui     enable Mac OS X GUI [default=no]], [WANT_MACOSX_GUI=$enableval], [WANT_MACOSX_GUI=no])
-
 dnl Mac OS X Sound
 AC_ARG_ENABLE(macosx-sound,  [  --enable-macosx-sound   enable Mac OS X Sound [default=no]], [WANT_MACOSX_SOUND=$enableval], [WANT_MACOSX_SOUND=no])
 
@@ -181,13 +178,11 @@ DEFINES="$DEFINES -DOS_$OS_TYPE"
 dnl Target CPU type.
 HAVE_I386=no
 HAVE_M68K=no
-HAVE_SPARC=no
 HAVE_POWERPC=no
 HAVE_X86_64=no
 case "$target_cpu" in
   i386* | i486* | i586* | i686* | i786* ) HAVE_I386=yes;;
   m68k* ) HAVE_M68K=yes;;
-  sparc* ) HAVE_SPARC=yes;;
   powerpc* ) HAVE_POWERPC=yes;;
   x86_64* | amd64* ) HAVE_X86_64=yes;;
 esac
@@ -378,8 +373,8 @@ else
   SDL_SUPPORT="none"
 fi
 
-dnl We need X11, if not using SDL or Mac GUI.
-if [[ "x$WANT_SDL_VIDEO" = "xno" -a "x$WANT_MACOSX_GUI" = "xno" ]]; then
+dnl We need X11, if not using SDL.
+if [[ "x$WANT_SDL_VIDEO" = "xno" ]]; then
   AC_PATH_XTRA
   if [[ "x$no_x" = "xyes" ]]; then
     AC_MSG_ERROR([You need X11 to run Basilisk II.])
@@ -469,7 +464,7 @@ if [[ "x$WANT_IMGUI" = "xyes" ]]; then
   IMGUI_EXPLICIT=yes
 fi
 if [[ "x$WANT_IMGUI" = "xauto" ]]; then
-  if [[ "x$WANT_SDL_VIDEO" = "xyes" -a "x$WANT_MACOSX_GUI" != "xyes" -a \( "$WANT_SDL_VERSION_MAJOR" = "3" -o "$WANT_SDL_VERSION_MAJOR" = "2" -o "$WANT_SDL_VERSION_MAJOR" = "1" \) ]]; then
+  if [[ "x$WANT_SDL_VIDEO" = "xyes" -a \( "$WANT_SDL_VERSION_MAJOR" = "3" -o "$WANT_SDL_VERSION_MAJOR" = "2" -o "$WANT_SDL_VERSION_MAJOR" = "1" \) ]]; then
     WANT_IMGUI=yes
   else
     WANT_IMGUI=no
@@ -872,27 +867,7 @@ AS_IF([test "x$with_vdeplug" = "xyes"], [
   AC_CHECK_LIB(vdeplug, vde_close, [], [have_vdeplug=no])
 ])
 
-if [[ "x$WANT_MACOSX_GUI" = "xyes" ]]; then
-  if [[ "x$WANT_IMGUI" = "xyes" ]]; then
-    AC_MSG_ERROR([--enable-imgui cannot be combined with --enable-macosx-gui.])
-  fi
-  CPPFLAGS="$CPPFLAGS -I../MacOSX"
-  LIBS="$LIBS -framework CoreAudio -framework AudioUnit -framework AudioToolbox"
-
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/Controller.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/Emulator.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/EmulatorView.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/PrefsEditor.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/NNThread.m"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/misc_macosx.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/clip_macosx.cpp"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/main_macosx.mm"
-  EXTRASYSSRCS="$EXTRASYSSRCS ../MacOSX/prefs_macosx.cpp"
-
-  VIDEOSRCS="../MacOSX/video_macosx.mm"
-else
-  EXTRASYSSRCS="$EXTRASYSSRCS main_unix.cpp prefs_unix.cpp"
-fi
+EXTRASYSSRCS="$EXTRASYSSRCS main_unix.cpp prefs_unix.cpp"
 
 if [[ "x$WANT_MACOSX_SOUND" = "xyes" ]]; then
   AUDIOSRC="../MacOSX/audio_macosx.cpp ../MacOSX/AudioBackEnd.cpp ../MacOSX/AudioDevice.cpp ../MacOSX/MacOSX_sound_if.cpp"
@@ -908,7 +883,7 @@ if [[ "x$WANT_SDL" = "xyes" ]]; then
 fi
 if [[ "x$WANT_SDL_VIDEO" = "xyes" ]]; then
   AC_DEFINE(USE_SDL_VIDEO, 1, [Define to enable SDL video graphics support])
-  VIDEOSRCS="../SDL/video_sdl.cpp ../SDL/video_sdl2.cpp ../SDL/video_sdl3.cpp "
+  VIDEOSRCS="../SDL/video_sdl.cpp ../SDL/video_sdl2.cpp ../SDL/video_sdl3.cpp ../SDL/sdl_hot_insert.cpp "
   KEYCODES="../SDL/keycodes"
   if [[ "x$ac_cv_framework_Carbon" = "xyes" ]]; then
     AC_MSG_CHECKING([whether __LP64__ is defined])
@@ -935,7 +910,7 @@ if [[ "x$WANT_SDL_VIDEO" = "xyes" ]]; then
       ;;
     esac
   fi
-elif [[ "x$WANT_MACOSX_GUI" != "xyes" ]]; then
+else
   VIDEOSRCS="video_x.cpp"
   KEYCODES="keycodes"
   EXTRASYSSRCS="$EXTRASYSSRCS clip_unix.cpp"
@@ -1675,29 +1650,6 @@ elif [[ "x$HAVE_GCC30" = "xyes" -a "x$HAVE_X86_64" = "xyes" ]]; then
     JITSRCS="cpuemu1_nf.cpp cpuemu2_nf.cpp cpuemu3_nf.cpp cpuemu4_nf.cpp cpuemu5_nf.cpp cpuemu6_nf.cpp cpuemu7_nf.cpp cpuemu8_nf.cpp $JITSRCS"
     CAN_JIT=yes
   fi
-elif [[ "x$HAVE_GCC27" = "xyes" -a "x$HAVE_SPARC" = "xyes" -a "x$HAVE_GAS" = "xyes" ]]; then
-  dnl SPARC CPU
-  case "$target_os" in
-  solaris*)
-    AC_MSG_CHECKING(SPARC CPU architecture)
-    SPARC_TYPE=`Solaris/which_sparc`
-    AC_MSG_RESULT($SPARC_TYPE)
-    case "$SPARC_TYPE" in
-    SPARC_V8)
-      ASM_OPTIMIZATIONS="SPARC V8 architecture"
-      DEFINES="$DEFINES -DSPARC_V8_ASSEMBLY" dnl -DOPTIMIZED_FLAGS"
-      CFLAGS="$CFLAGS -Wa,-Av8"
-      CXXFLAGS="$CXXFLAGS -Wa,-Av8"
-      ;;
-    SPARC_V9)
-      ASM_OPTIMIZATIONS="SPARC V9 architecture"
-      DEFINES="$DEFINES -DSPARC_V9_ASSEMBLY" dnl -DOPTIMIZED_FLAGS"
-      CFLAGS="$CFLAGS -Wa,-Av9"
-      CXXFLAGS="$CXXFLAGS -Wa,-Av9"
-      ;;
-    esac
-    ;;
-  esac
 elif [[ "x$WANT_NATIVE_M68K" = "xyes" ]]; then
   dnl Native m68k, no emulation
   CPUINCLUDES="-I../native_cpu"
@@ -2022,7 +1974,6 @@ dnl Print summary.
 echo
 echo Basilisk II configuration summary:
 echo
-echo Mac OS X GUI ........................... : $WANT_MACOSX_GUI
 echo Mac OS X Sound ......................... : $WANT_MACOSX_SOUND
 echo SDL support ............................ : $SDL_SUPPORT
 echo SDL major-version ...................... : $WANT_SDL_VERSION_MAJOR

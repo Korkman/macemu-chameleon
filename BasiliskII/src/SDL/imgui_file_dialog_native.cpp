@@ -28,9 +28,6 @@
 #include <thread>
 
 #ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
 #  include <windows.h>
 #  include <commdlg.h>
 #  include <shobjidl.h>
@@ -406,12 +403,14 @@ struct NativeFileDialog::DialogRequest {
 	                   std::vector<NativeFileFilter> filters,
 	                   Callback on_selected)
 	{
+		state->open_count.fetch_add(1);
 		std::thread([state = std::move(state),
 		             mode,
 		             default_location = std::move(default_location),
 		             filters = std::move(filters),
 		             cb = std::move(on_selected)]() mutable {
 			std::string chosen = RunNativeDialogBlocking(mode, default_location, filters);
+			state->open_count.fetch_sub(1);
 			if (!chosen.empty()) {
 				std::lock_guard<std::mutex> lock(state->mutex);
 				if (state->alive) {

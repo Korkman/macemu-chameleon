@@ -33,6 +33,7 @@
 #include "disk.h"
 #include "cdrom.h"
 #include "scsi.h"
+#include "scsi_sim.h"
 #include "video.h"
 #include "audio.h"
 #include "ether.h"
@@ -46,6 +47,7 @@
 #include "user_strings.h"
 #include "emul_op.h"
 #include "thunks.h"
+#include "nanokernel2.h"
 
 #define DEBUG 0
 #include "debug.h"
@@ -293,6 +295,9 @@ void EmulOp(M68kRegisters *r, uint32 pc, int selector)
 			TimerReset();
 			MacOSUtilReset();
 			EtherResetCachedAllocation();
+			NK2Reset();
+			ROMResetMachineType();
+			RsrcPatchesReset();
 			ether_reset();
 			AudioReset();
 			ResetExtFSInstallGuard();
@@ -302,16 +307,21 @@ void EmulOp(M68kRegisters *r, uint32 pc, int selector)
 #ifdef USE_SDL_AUDIO
 			PlayStartupSound();
 #endif
-			// Enable DR emulator (disabled for now)
-			if (PrefsFindBool("jit68k") && 0) {
+			// Enable 68k DR emulator if requested and mapped
+			if (PrefsFindBool("jit68k") && dr_memory_mapped) {
 				D(bug("DR activated\n"));
 				WriteMacInt32(KernelDataAddr + 0x17a0, 3);		// Prepare for DR emulator activation
 				WriteMacInt32(KernelDataAddr + 0x17c0, DR_CACHE_BASE);
 				WriteMacInt32(KernelDataAddr + 0x17c4, DR_CACHE_SIZE);
 				WriteMacInt32(KernelDataAddr + 0x1b04, DR_CACHE_BASE);
 				WriteMacInt32(KernelDataAddr + 0x1b00, DR_EMULATOR_BASE);
-				memcpy((void *)(uintptr)DR_EMULATOR_BASE, (void *)(uintptr)(ROMBase + 0x370000), DR_EMULATOR_SIZE);
+				memcpy(Mac2HostAddr(DR_EMULATOR_BASE), ROMBaseHost + 0x370000, DR_EMULATOR_SIZE);
+				Mac_memset(DR_CACHE_BASE, 0, DR_CACHE_SIZE);
 				MakeExecutable(0, DR_EMULATOR_BASE, DR_EMULATOR_SIZE);
+				MakeExecutable(0, DR_CACHE_BASE, DR_CACHE_SIZE);
+			} else {
+				WriteMacInt32(KernelDataAddr + 0x17a0, 0);
+				WriteMacInt32(KernelDataAddr + 0x1b00, 0);
 			}
 			tick_inhibit = false;
 			break;
@@ -356,6 +366,10 @@ void EmulOp(M68kRegisters *r, uint32 pc, int selector)
 					ClearInterruptFlag(INTFLAG_AUDIO);
 					AudioInterrupt();
 				}
+				if (InterruptFlags & INTFLAG_USB) {
+					ClearInterruptFlag(INTFLAG_USB);
+					ExecuteNative(NATIVE_USB_IRQ);
+				}
 				if (InterruptFlags & INTFLAG_ADB) {
 					ClearInterruptFlag(INTFLAG_ADB);
 					ADBInterrupt();
@@ -370,6 +384,13 @@ void EmulOp(M68kRegisters *r, uint32 pc, int selector)
 		case OP_SCSI_DISPATCH: {	// SCSIDispatch() replacement
 			uint32 ret = ReadMacInt32(r->a[7]);
 			uint16 sel = ReadMacInt16(r->a[7] + 4);
+			if (sel > 14) {
+				if (uint32 dispatch = ScsiSimOldDispatch(sel)) {
+					// Not an old call: on to the SCSI Manager 4.3
+					r->a[0] = dispatch;
+					break;
+				}
+			}
 			r->a[7] += 6;
 //			D(bug("SCSIDispatch(%d)\n", sel));
 			int stack;
@@ -430,6 +451,25 @@ void EmulOp(M68kRegisters *r, uint32 pc, int selector)
 			r->a[7] += stack;
 			break;
 		}
+
+		case OP_SCSI_SIM_REGISTER: {	// end of InitSCSIMgr: register our SIM
+			uint32 d0 = r->d[0];
+			ScsiSimRegister();
+			r->d[0] = d0;
+			break;
+		}
+
+		case OP_SCSI_SIM_ACTION: {	// SIMaction(pb, statics): D0 = pb, A0 = MakeCallback or 0
+			uint32 pb = ReadMacInt32(r->a[7] + 4);
+			r->a[0] = ScsiSimAction(pb);
+			r->d[0] = pb;
+			break;
+		}
+
+		case OP_SCSI_SIM_BOOT:		// after the startup search loaded the SCSI drivers
+			r->a[7] += 8;			// (replaces addq.w #8,a7 after the call)
+			ScsiSimBootOrder();
+			break;
 
 		case OP_SCSI_ATOMIC:		// SCSIAtomic() replacement
 			D(bug("SCSIAtomic\n"));

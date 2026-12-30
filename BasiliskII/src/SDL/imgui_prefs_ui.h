@@ -51,7 +51,9 @@ VmArch DetectVmArch(const std::string &vmdir,
 const char *VmArchToPrefString(VmArch arch);
 const char *VmArchDisplayName(VmArch arch);
 std::string MakeRelativeToBundle(const std::string &vmdir, const std::string &abs_path);
-bool CreateRawDiskImage(const std::string &path, uint64_t size_mb, std::string *error_out = nullptr);
+bool CreateDiskImage(const std::string &path, uint64_t size_mb, bool sparse = false, std::string *error_out = nullptr);
+void HandleDragDropReorderTarget(const char *payload_type, int row_idx, float ui_s, int &drag_src, int &drag_dst,
+                                 float override_line_y = -1.0f);
 
 class PrefsDocument;
 
@@ -126,6 +128,7 @@ struct PrefsPanelCallbacks {
 class ImGuiPrefsPanel {
 public:
 	ImGuiPrefsPanel();
+	~ImGuiPrefsPanel();
 
 	// Renders the left category sidebar + active settings pane inside the current ImGui region.
 	// If bundle_dir is non-empty, file pickers default to bundle_dir and normalize paths inside it.
@@ -162,6 +165,10 @@ private:
 	void DrawNetworkSerialTab(const DrawContext &ctx);
 	void DrawJitMiscTab(const DrawContext &ctx);
 	void DrawCreateDiskModal(const DrawContext &ctx);
+	void DrawConvertDiskModal(const DrawContext &ctx);
+	void CompactSparseBundle(const std::string &resolved);
+	void OpenConvertDiskModal(const std::string &disk_entry, const std::string &resolved, uint64_t fsize);
+	void SetFeedback(std::string msg, bool is_error, double duration_secs = 4.0);
 	bool TryCopyIntoBundle(const std::string &bundle_dir, const std::string &resolved_src, std::string &out_rel);
 	void DrawCopyFeedback() const;
 
@@ -176,7 +183,11 @@ private:
 	std::string new_disk_path_;
 	int new_disk_size_mb_ = 500;
 	bool new_disk_overwrite_ = false;
+	bool new_disk_sparse_ = true;
 	std::string create_disk_error_;
+
+	struct ConvertSession;
+	std::unique_ptr<ConvertSession> convert_;
 
 	// Inline status feedback (e.g. copy to bundle)
 	std::string copy_feedback_;
@@ -186,7 +197,9 @@ private:
 	// Add redir / host_domain inputs
 	std::string new_redir_input_;
 	std::string new_host_domain_input_;
+	bool custom_resolution_mode_ = false;
 	bool custom_ether_mode_ = false;
+	bool custom_serial_mode_[2] = {false, false};
 
 	// Zap PRAM confirmation feedback
 	double zap_pram_feedback_until_ = 0.0;

@@ -15,8 +15,8 @@ SDL_LIBS = @SDL_LIBS@
 SLIRP_CFLAGS = @SLIRP_CFLAGS@
 
 CFLAGS = @CFLAGS@ $(SDL_CFLAGS)
-CXXFLAGS = @CXXFLAGS@ $(SDL_CFLAGS)
-CPPFLAGS = @CPPFLAGS@
+CXXFLAGS = @CXXFLAGS@ -DNOMINMAX $(SDL_CFLAGS)
+CPPFLAGS = @CPPFLAGS@ -DWIN32_LEAN_AND_MEAN
 LDFLAGS = @LDFLAGS@ -static -static-libgcc -static-libstdc++
 LIBS = @LIBS@
 WIN_RES_OBJS = @WIN_RES_OBJS@
@@ -50,12 +50,12 @@ OBJ_SS     = obj_ss
 # 1. Shared common library (compiled once)
 # -------------------------------------------------------------------------
 COMMON_SRCS = \
-	main_chameleon.cpp emu_runtime.cpp chameleon_icon.cpp prefs_items_unified.cpp user_strings_unified.cpp launcher_app.cpp \
-	prefs.cpp vm_bundle.cpp timer.cpp adb.cpp sony.cpp disk.cpp cdrom.cpp scsi.cpp audio.cpp extfs.cpp bincue.cpp \
+	main_chameleon.cpp emu_runtime.cpp chameleon_icon.cpp prefs_items_unified.cpp user_strings_unified.cpp launcher_app.cpp launcher_disk_broker_noop.cpp launcher_print_spool.cpp \
+	prefs.cpp vm_bundle.cpp timer.cpp adb.cpp imagewriter.cpp sony.cpp disk.cpp disk_sparsebundle.cpp cdrom.cpp scsi.cpp scsi_target.cpp audio.cpp extfs.cpp bincue.cpp \
 	vm_alloc.cpp sigsegv.cpp video_blit.cpp \
-	sys_windows.cpp prefs_windows.cpp timer_windows.cpp serial_windows.cpp clip_windows.cpp extfs_windows.cpp posix_emu.cpp util_windows.cpp \
+	sys_windows.cpp prefs_windows.cpp timer_windows.cpp serial_windows.cpp clip_windows.cpp extfs_windows.cpp posix_emu.cpp util_windows.cpp tinyxml2.cpp \
 	scsi_dummy.cpp \
-	audio_sdl.cpp audio_sdl3.cpp vm_process.cpp prefs_editor_imgui.cpp imgui_prefs_ui.cpp \
+	audio_sdl.cpp audio_sdl3.cpp sdl_hot_insert.cpp vm_process.cpp prefs_editor_imgui.cpp imgui_prefs_ui.cpp \
 	imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp imgui_stdlib.cpp \
 	@IMGUI_SDL_SRCS@ @SANDBOX_SRCS@
 
@@ -89,7 +89,7 @@ B2_OBJS = $(addprefix $(OBJ_B2)/,$(addsuffix .o,$(basename $(B2_SRCS))))
 # -------------------------------------------------------------------------
 SS_SRCS = \
 	ss_bridge.cpp \
-	main.cpp rom_patches.cpp rsrc_patches.cpp emul_op.cpp name_registry.cpp macos_util.cpp xpram.cpp gfxaccel.cpp video.cpp ether.cpp thunks.cpp serial.cpp \
+	main.cpp rom_patches.cpp rsrc_patches.cpp emul_op.cpp name_registry.cpp nanokernel2.cpp scsi_sim.cpp usb_uim.cpp macos_util.cpp xpram.cpp gfxaccel.cpp video.cpp ether.cpp thunks.cpp serial.cpp \
 	main_windows.cpp xpram_windows.cpp ether_windows.cpp \
 	video_sdl.cpp video_sdl2.cpp video_sdl3.cpp \
 	@SS_CPU_SRCS@
@@ -132,9 +132,10 @@ COMPILE_COMMON_CXX = $(CXX) $(CPPFLAGS) $(COMMON_INC) $(COMMON_DEFS) $(CXXFLAGS)
 COMPILE_COMMON_CC  = $(CC)  $(CPPFLAGS) $(COMMON_INC) $(COMMON_DEFS) $(CFLAGS) -c $< -o $@
 
 $(OBJ_COMMON)/chameleon_icon.o: chameleon_icon_data.h
+$(OBJ_COMMON)/launcher_app.o: chameleon_icon_data.h
 
-chameleon_icon_data.h: $(CH_SRC)/gen_icon_data.pl $(B2_SRC)/MacOSX/BasiliskII.icns $(SS_SRC)/MacOSX/SheepShaver.icns
-	$(PERL) $(CH_SRC)/gen_icon_data.pl $(B2_SRC)/MacOSX/BasiliskII.icns $(SS_SRC)/MacOSX/SheepShaver.icns $@
+chameleon_icon_data.h: $(CH_SRC)/gen_icon_data.pl $(B2_SRC)/MacOSX/BasiliskII.icns $(SS_SRC)/MacOSX/SheepShaver.icns $(CH_SRC)/MacOSX/Chameleon.icns
+	$(PERL) $(CH_SRC)/gen_icon_data.pl $(B2_SRC)/MacOSX/BasiliskII.icns $(SS_SRC)/MacOSX/SheepShaver.icns $(CH_SRC)/MacOSX/Chameleon.icns $@
 
 $(OBJ_COMMON)/%.o: $(CH_SRC)/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/%.o: $(B2_SRC)/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
@@ -147,6 +148,7 @@ $(OBJ_COMMON)/%.o: $(B2_SRC)/SDL/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/%.o: $(B2_SRC)/third_party/imgui/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/%.o: $(B2_SRC)/third_party/imgui/misc/cpp/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/%.o: $(B2_SRC)/third_party/imgui/backends/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
+$(OBJ_COMMON)/%.o: $(B2_SRC)/third_party/tinyxml2/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/cdenable_%.o: $(B2_SRC)/Windows/cdenable/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/router_%.o: $(B2_SRC)/Windows/router/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
 $(OBJ_COMMON)/router_mib_%.o: $(B2_SRC)/Windows/router/mib/%.cpp | $(OBJ_COMMON) ; $(COMPILE_COMMON_CXX)
